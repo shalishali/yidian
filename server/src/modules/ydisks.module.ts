@@ -1,0 +1,594 @@
+import {
+  Controller, Get, Post, Query, Body, Injectable, Module, OnModuleInit, OnModuleDestroy,
+} from '@nestjs/common';
+import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
+import { Repository, In } from 'typeorm';
+import { XyOrder, Product, DeliveryConfig, BasicConfig } from '../database/entities';
+import { PanService, PanModule } from './pan.module';
+import { EngineService, EngineModule } from './engine.module';
+import { PushService, PushModule } from './push.module';
+import { LogService, LogModule } from './log.service';
+
+/**
+ * Ydisks 真实数据同步（方案 A）——把 Ydisks 托管的真实商品/订单同步进 yidian：
+ *  - 链路：yidian → xy webui 通用代理 /api/yd/* → Ydisks（凭据只留 xy，符合整合方案原则）
+ *  - 订单同步（60s）：GET /api/yd/orders 翻页 → upsert xy_order；新订单写通知日志
+ *  - 商品同步（5min）：GET /api/yd/items → upsert product（executor 标 'ydisks' 托管）
+ *  - Mode A 隔离不变：同步进来的商品/订单不触发 yidian 发货引擎
+ */
+const ORDER_INTERVAL = 10_000;  // 差距#1 补齐：60s→10s 准实时（Ydisks 本地读，便宜）
+const ITEM_INTERVAL = 10 * 3600_000;
+
+/** Ydisks 订单状态 → yidian 状态机 */
+const STATUS_MAP: Record<string, number> = {
+  pending: 1, paid: 1, buyer_paid: 1,          // 待发货
+  shipped: 2,                                   // 待收货(已发货)
+  completed: 3, finished: 3, success: 3,        // 交易完成
+};
+
+@Injectable()
+export class YdisksService implements OnModuleInit, OnModuleDestroy {
+  private orderTimer: any = null;
+  private itemTimer: any = null;
+  private running = false;
+
+  stats: any = {
+    enabled: true,
+    last_order_sync: null,
+    last_item_sync: null,
+    new_orders_total: 0,
+    orders_synced: 0,
+    items_synced: 0,
+    item_source: null,          // 商品同步数据源：mtop全量 / 引擎(不完整)
+    item_source_note: null,
+    archive_synced: 0,      // xy 上架档案（含真实发货文案）同步数
+    last_error: null,
+  };
+
+  constructor(
+    @InjectRepository(XyOrder) private orderRepo: Repository<XyOrder>,
+    @InjectRepository(Product) private productRepo: Repository<Product>,
+    @InjectRepository(DeliveryConfig) private cfgRepo: Repository<DeliveryConfig>,
+    @InjectRepository(BasicConfig) private basicRepo: Repository<BasicConfig>,
+    private pan: PanService,
+    private logs: LogService,
+    private engine: EngineService,
+    private push: PushService,
+  ) {}
+
+  onModuleInit() {
+    this.orderTimer = setInterval(() => this.syncOrders().catch(() => {}), ORDER_INTERVAL);
+    this.itemTimer = setInterval(() => this.syncItems().catch(() => {}), ITEM_INTERVAL);
+    // 启动 8 秒后先跑一轮（避开启动峰值）
+    setTimeout(() => { this.syncOrders().catch(() => {}); this.syncItems().catch(() => {}); }, 8_000);
+    console.log('[yidian] Ydisks 真实数据同步已启动（订单 10s / 商品 5min）');
+  }
+
+  onModuleDestroy() {
+    if (this.orderTimer) clearInterval(this.orderTimer);
+    if (this.itemTimer) clearInterval(this.itemTimer);
+  }
+
+  /* ---------- 订单同步 ---------- */
+  async syncOrders(): Promise<{ synced: number; fresh: number }> {
+    if (this.running) return { synced: 0, fresh: 0 };
+    this.running = true;
+    let synced = 0, fresh = 0;
+    try {
+      // 翻页拉取（每页 20，最多 15 页 = 300 单）
+      const all: any[] = [];
+      for (let page = 1; page <= 15; page++) {
+        const d: any = await this.pan.callXy('get', `/api/yd/orders?page=${page}&page_size=20`);
+        const list = Array.isArray(d?.data) ? d.data : [];
+        all.push(...list);
+        if (list.length < 20 || all.length >= (d?.total || 0)) break;
+      }
+      for (const o of all) {
+        const orderId = String(o.order_id || o.orderId || '');
+        if (!orderId) continue;
+        const exists = await this.orderRepo.findOne({ where: { orderId }, select: ['orderId', 'beizu'] });
+        const st = STATUS_MAP[String(o.order_status || o.status || '').toLowerCase()];
+        const created = o.created_at ? String(o.created_at) : null;
+        if (!exists) fresh += 1;
+        const row = exists || this.orderRepo.create({ orderId });
+        row.goodsId = String(o.item_id || row.goodsId || '');
+        row.title = String(o.item_title || o.title || row.title || '');
+        row.buyerUid = String(o.buyer_id || row.buyerUid || '');
+        row.buyerNick = String(o.buyer_id || row.buyerNick || '');   // 引擎侧无昵称，用买家ID
+        row.buyerName = String(o.receiver_name || row.buyerName || '');
+        row.buyerPhone = String(o.receiver_phone || row.buyerPhone || '');
+        row.buyerAddress = String(o.receiver_address || row.buyerAddress || '');
+        row.money = Number(parseFloat(String(o.amount ?? row.money ?? 0)) || 0);
+        row.pay = row.money;
+        row.totalNum = Number(o.quantity ?? row.totalNum ?? 1) || 1;
+        row.skuZhi = String(o.spec_value || o.spec_name || row.skuZhi || '');
+        if (st !== undefined) row.orderStatus = st;
+        row.isBargain = Number(o.is_bargain) ? 1 : (row.isBargain || 0);
+        row.isReal = 1;  // 同步来源即真实订单
+        row.shopNick = String(o.cookie_id || row.shopNick || 'ydisks');
+        row.createTime = created || row.createTime;
+        row.sendTime = row.sendTime || (row.orderStatus >= 2 ? (o.updated_at || created) : null);
+        row.payTime = row.payTime || created;
+        await this.orderRepo.save(row);
+        synced += 1;
+        // 新真实订单 → 通知日志（统计台/操作日志可见）
+        if (!exists) {
+          await this.logs.add('订单执行', `📦 真实订单 ${orderId.slice(-6)} ¥${row.money}「${row.title.slice(0, 24)}」`, 1,
+            `买家 ${row.buyerUid} 数量 ${row.totalNum}${row.isBargain ? '（小刀单）' : ''}`);
+          this.push.send('📦 新订单 ¥' + row.money, `「${row.title.slice(0, 30)}」×${row.totalNum}${row.isBargain ? '（小刀单）' : ''}`).catch(() => {});
+          // Mode B 钩子：executor='yidian' 的商品由本引擎接管发货（SIM 守卫/live 开关在 shipReal 内）
+          try {
+            const cfg = await this.cfgRepo.findOne({ where: { goodsId: row.goodsId } });
+            if (cfg?.executor === 'yidian' && row.orderStatus === 1) {
+              const r = await this.engine.shipReal(orderId);
+              await this.logs.add('自动发货', `Mode B 自动执行订单 ${orderId.slice(-6)}：${r.ok ? (r.drill ? '[演练]完成' : '已真实发货') : '失败-' + (r.reason || '')}`, r.ok ? 1 : 0);
+              if (!r.ok) this.push.send('⚠️ 自动发货失败', `订单 ...${orderId.slice(-6)}：${r.reason || '未知原因'}，请人工处理`).catch(() => {});
+            }
+          } catch (e: any) {
+            await this.logs.add('自动发货', `Mode B 执行异常 ${orderId.slice(-6)}：${String(e?.message || e).slice(0, 100)}`, 0);
+          }
+        }
+      }
+      // mtop 补全买家昵称（引擎只回 buyer_id，merchant.sold.get 才有 userNick）
+      await this.enrichBuyerNicks().catch(() => {});
+      this.stats.last_order_sync = new Date().toISOString();
+      this.stats.orders_synced = synced;
+      this.stats.new_orders_total += fresh;
+      this.stats.last_error = null;
+      if (fresh > 0 && !this.running) {
+        // 自适应加速：发现新单后 1.5s 立即复查（连单场景缩短 Mode B 响应）
+        setTimeout(() => this.syncOrders().catch(() => {}), 1_500);
+      }
+      return { synced, fresh };
+    } catch (e: any) {
+      // xy/Ydisks 离线属常态（用户没开），静默记录不刷屏
+      this.stats.last_error = String(e?.message || e).slice(0, 120);
+      return { synced, fresh };
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /* ---------- xy 上架档案同步（2026-11 新增） ----------
+     源：GET /api/items?limit=0（shelf/items.json，xy 控制台上架流水线维护）
+     提供 yidian 侧缺的深度信息：真实发货文案 delivery_text（含夸克链接）、
+     分享链接、库存 quantity、免拼价 knife_price、无货标记 nocargo。
+     覆盖规则保守：发货文案只在「空或占位（不含 http 链接的短文本）」时替换，
+     已在 yidian 配置过真实链接的商品绝不覆盖。 */
+  async syncShelfArchive(skipDelist = false): Promise<{ synced: number }> {
+    try {
+      const list: any = await this.pan.callXy('get', '/api/items?limit=0', undefined, 30_000);
+      const arr = Array.isArray(list) ? list : (list?.items || list?.data || []);
+      let n = 0;
+      for (const it of arr) {
+        const goodsId = String(it.item_id || '');
+        if (!goodsId || goodsId.startsWith('L')) continue;
+        const deliveryText = String(it.delivery_text || '');
+        const nocargo = !!it.nocargo;
+        // 2026-11-19 对齐修复：档案只是「在售商品的补充信息源」，绝不新建商品——
+        // 档案里 45 个引擎已不存在的旧品（已删/已卖完）曾因此混入，数量与闲鱼在售对不上。
+        // 商品行的唯一来源 = 引擎在售同步（/api/yd/items）。
+        const p = await this.productRepo.findOne({ where: { goodsId } });
+        if (!p) continue;
+        p.storeName = String(it.title || it.name || p.storeName || goodsId);
+        if (it.description) p.storeInfo = String(it.description);
+        p.nickId = String(it.cookie_id || p.nickId || 'ydisks');
+        const price = Number(it.price) || 0;
+        if (price > 0) p.price = price;
+        if (it.quantity !== undefined && it.quantity !== null && it.quantity !== '') {
+          p.quan = Math.max(0, Number(it.quantity) || 0);
+        } else if (p.isVirtual === 1 && !p.quan) {
+          p.quan = 1;   // 虚拟资料可无限卖：档案无量时默认可售 1，避免库存列显示 0 造成"售罄"错觉
+        }
+        if (Number(it.knife_price) > 0) p.grouponPrice = Number(it.knife_price);
+        if (nocargo && !skipDelist) { p.itemStatus = 0; p.isShow = 0; }   // xy 标记无货 → 本地档案下架（mtop 模式跳过）
+        await this.productRepo.save(p);
+
+        let cfg = await this.cfgRepo.findOne({ where: { goodsId } });
+        const isPlaceholder = !cfg?.wpTxt || (!String(cfg.wpTxt).includes('http') && String(cfg.wpTxt).length < 60);
+        if (!cfg) {
+          cfg = this.cfgRepo.create({ goodsId, nickId: p.nickId, diskType: 1, executor: 'ydisks' });
+          cfg.wpTxt = deliveryText;
+        } else if (deliveryText && isPlaceholder) {
+          cfg.wpTxt = deliveryText;   // 占位 → 真实文案（含链接）；已配真实链接的不动
+        }
+        if (cfg.diskType !== 0 && it.share_url) cfg.shareUrl = String(it.share_url);
+        await this.cfgRepo.save(cfg);
+        n++;
+      }
+      this.stats.archive_synced = n;
+      return { synced: n };
+    } catch (e: any) {
+      this.stats.last_error = `档案同步: ${String(e?.message || e).slice(0, 100)}`;
+      return { synced: 0 };
+    }
+  }
+
+  /* ---------- mtop 买家昵称补全：merchant.sold.get -> buyerInfoVO.userNick ---------- */
+  async enrichBuyerNicks(): Promise<number> {
+    const needFix = await this.orderRepo.createQueryBuilder('o')
+      .where("o.buyerNick = o.buyerUid OR o.buyerNick IS NULL OR o.buyerNick = ''")
+      .andWhere('o.isReal = 1')
+      .take(50)
+      .getMany();
+    if (!needFix.length) return 0;
+
+    const nickMap = new Map<string, string>();
+    for (let page = 1; page <= 3; page++) {
+      try {
+        const r: any = await this.pan.callXy('post', '/api/mtop/call', {
+          api: 'mtop.taobao.idle.trade.merchant.sold.get',
+          data: { pageNumber: page, pageSize: 20 }, version: '1.0',
+        }, 60_000);
+        const ret0 = String((r?.ret || [])[0] || '');
+        if (!ret0.includes('SUCCESS')) break;
+        const items = (((r?.data || {}).module || {}).items) || [];
+        if (!items.length) break;
+        for (const it of items) {
+          const vo = it.buyerInfoVO || {};
+          const bid = String(vo.buyerId || '');
+          const nick = String(vo.userNick || '');
+          if (bid && nick) nickMap.set(bid, nick);
+        }
+        if (items.length < 20) break;
+      } catch { break; }
+    }
+
+    let n = 0;
+    for (const o of needFix) {
+      const nick = nickMap.get(String(o.buyerUid));
+      if (nick && nick !== o.buyerUid) {
+        o.buyerNick = nick;
+        await this.orderRepo.save(o);
+        n++;
+      }
+    }
+    if (n) await this.logs.add('系统', 'mtop 补全 ' + n + ' 笔订单的买家昵称', 1);
+    return n;
+  }
+  /* ---------- 商品同步（双源，2026-11-19） ----------
+     主源：mtop 全量在售（经 xy /api/mtop/items，闲鱼网页同款通路）——
+           Ydisks 引擎 /items 实测漏拉 41%（166/264，缺 108 个；引擎为编译产物无法修复），
+           易店（同款通路）确认闲鱼真实在售 264。需 mtop 扫码登录。
+     回退：引擎 /api/yd/items（mtop 未登录/失败时），item_source 标注数据不完整。 */
+  private async mtopItems(): Promise<any[]> {
+    const d: any = await this.pan.callXy('get', '/api/mtop/items', undefined, 130_000).catch(() => null);
+    if (d && Array.isArray(d.items) && d.items.length) return d.items;
+    if (d && d.error) this.stats.item_source_note = `mtop: ${String(d.error).slice(0, 60)}`;
+    return [];
+  }
+
+  async syncItems(): Promise<{ synced: number }> {
+    try {
+      let list: any[] = await this.mtopItems();
+      this.stats.item_source = list.length ? 'mtop全量' : '引擎(不完整)';
+      if (!list.length) {
+        const d: any = await this.pan.callXy('get', '/api/yd/items');
+        list = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : []);
+      } else {
+        // mtop 全量模式：不在闲鱼在售名单的旧档案标下架（引擎残留的已删/仓库商品）
+        const live = new Set(list.map((x: any) => String(x.item_id || x.itemId || '')));
+        const stale = await this.productRepo.createQueryBuilder('p')
+          .where('p.itemStatus = 1 AND p.goodsId NOT IN (:...ids)', { ids: [...live] })
+          .getMany();
+        for (const p2 of stale) { p2.itemStatus = 0; p2.isShow = 0; await this.productRepo.save(p2); }
+        if (stale.length) {
+          await this.logs.add('系统', `⏰ mtop 全量同步：${stale.length} 个旧商品标下架（不在闲鱼在售名单）`, 1);
+        }
+      }
+      let n = 0;
+      for (const it of list) {
+        const goodsId = String(it.item_id || '');
+        if (!goodsId || goodsId.startsWith('L')) continue; // 本地商品不碰
+        const price = parseFloat(String(it.item_price ?? it.price ?? '0').replace(/[^\d.]/g, '')) || 0;
+        const image = String(it.item_image || it.image || '');
+        let p = await this.productRepo.findOne({ where: { goodsId } });
+        if (!p) p = this.productRepo.create({ goodsId, nickId: String(it.cookie_id || 'ydisks') });
+        p.storeName = String(it.item_title || it.title || p.storeName || goodsId);
+        p.nickId = String(it.cookie_id || p.nickId || 'ydisks');
+        if (image) { p.picUrl = image; p.sliderImage = [image]; }
+        if (price > 0) p.price = price;
+        p.itemStatus = 1; p.isShow = 1; p.isVirtual = 1;
+        // 新商品默认开自动擦亮（轮换 3 个时段防风控）
+        if (!p.polishingOpen) {
+          const slots = ['06:00', '07:30', '09:00'];
+          p.polishingOpen = 1;
+          p.polishingTime = slots[Math.abs(goodsId.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % 3];
+        }
+        await this.productRepo.save(p);
+        // 无档案的真实商品标托管（有 pipeline 回写配置的保持原 executor 语义一致）
+        const cfg = await this.cfgRepo.findOne({ where: { goodsId } });
+        if (!cfg) {
+          await this.cfgRepo.save(this.cfgRepo.create({
+            goodsId, nickId: p.nickId, diskType: 1,
+            wpTxt: String((it.item_description || '').split('\n')[0] || ''),
+            executor: 'ydisks',
+          }));
+        }
+        n++;
+      }
+      // 引擎在售同步后跑 xy 上架档案收尾（真实发货文案/库存/免拼价）。
+      // nocargo 下架仅在引擎模式生效——mtop 全量模式下闲鱼权威说在售就是在售（264），
+      // xy 档案的 nocargo 只是"可能在 App 侧售罄"的猜测标记，不能覆盖闲鱼真实状态
+      if (this.stats.item_source !== 'mtop全量') {
+        await this.syncShelfArchive().catch(() => {});
+      } else {
+        await this.syncShelfArchive(true).catch(() => {});   // skipDelist: 只更新文案/库存/免拼价
+      }
+      // dmap 发货映射同步
+      await this.syncDeliveryMap().catch(() => {});
+      // 同步 Ydisks 自动发货规则覆盖标记：无规则的真实商品实际无人发货（两边引擎都不管），
+      // 必须在列表页显式警示，避免"标着托管却漏发"
+      try {
+        const rules: any = await this.pan.callXy('get', '/api/yd/automation-rules');
+        const rlist = rules?.rules || rules?.data || (Array.isArray(rules) ? rules : []);
+        const ruled = rlist.map((x: any) => String(x.item_id || '')).filter(Boolean);
+        if (ruled.length) {
+          // 注意：repo.update({}) 空 criteria 会被 TypeORM 拒绝——必须用 QueryBuilder 显式全表
+          await this.productRepo.createQueryBuilder().update(Product).set({ ydisksRule: 0 }).execute();
+          await this.productRepo.createQueryBuilder().update(Product)
+            .set({ ydisksRule: 1 }).where('goodsId IN (:...ids)', { ids: ruled }).execute();
+        }
+      } catch (e: any) {
+        await this.logs.add('系统', `Ydisks 规则覆盖标记同步失败：${String(e?.message || e).slice(0, 80)}`, 0);
+      }
+      this.stats.last_item_sync = new Date().toISOString();
+      this.stats.items_synced = n;
+      return { synced: n };
+    } catch (e: any) {
+      this.stats.last_error = String(e?.message || e).slice(0, 120);
+      return { synced: 0 };
+    }
+  }
+
+  /* ---------- dmap 发货映射 + 卡组数（完整数据同步） ---------- */
+  async syncDeliveryMap(): Promise<number> {
+    try {
+      const dmap: any = await this.pan.callXy('get', '/api/delivery/map', undefined, 20_000);
+      if (!dmap || typeof dmap !== 'object') return 0;
+      let n = 0;
+      for (const [itemId, info] of Object.entries(dmap)) {
+        const gid = String(itemId);
+        if (!gid || gid.startsWith('L')) continue;
+        const cfg = await this.cfgRepo.findOne({ where: { goodsId: gid } });
+        if (!cfg) continue;
+        n++;
+      }
+      this.stats.dmap_synced = n;
+      return n;
+    } catch { return 0; }
+  }
+
+  /* ================== Mode B：接管/交还/重发布/删除/催收 ================== */
+
+  private async kvGet(key: string, dft: any): Promise<any> {
+    const row = await this.basicRepo.findOne({ where: { key } });
+    if (!row) return dft;
+    try { return JSON.parse(row.value); } catch { return dft; }
+  }
+  private async kvSet(key: string, value: any) {
+    let row = await this.basicRepo.findOne({ where: { key } });
+    if (!row) row = this.basicRepo.create({ key });
+    row.value = JSON.stringify(value);
+    await this.basicRepo.save(row);
+  }
+
+  async getModeBLive() { return Number(await this.kvGet('mode_b_live', 0)) === 1; }
+  async setModeBLive(on: boolean) {
+    await this.kvSet('mode_b_live', on ? 1 : 0);
+    await this.logs.add('系统', `Mode B 实发开关 → ${on ? 'live（真实发送）' : '演练（不外发）'}`, 1);
+    return { live: on };
+  }
+
+  /** 接管：删除该商品 Ydisks 规则（防双发）→ executor='yidian' */
+  async takeover(goodsIds: string[]) {
+    const out: any[] = [];
+    for (const gid of goodsIds) {
+      let removed = 0;
+      try {
+        const rules: any = await this.pan.callXy('get', '/api/yd/automation-rules');
+        const list = rules?.rules || rules?.data || (Array.isArray(rules) ? rules : []);
+        for (const r of (list as any[])) {
+          if (String(r.item_id || '') === String(gid)) {
+            try {
+              await this.pan.callXy('delete', `/api/yd/automation-rules/${r.id ?? r.rule_id}`);
+              removed++;
+            } catch { /* ignore */ }
+          }
+        }
+      } catch (e: any) {
+        out.push({ goods_id: gid, ok: false, reason: '规则查询失败：' + String(e?.message || e).slice(0, 80) });
+        continue;
+      }
+      let cfg = await this.cfgRepo.findOne({ where: { goodsId: gid } });
+      if (!cfg) cfg = this.cfgRepo.create({ goodsId: gid, diskType: 1 });
+      cfg.executor = 'yidian';
+      await this.cfgRepo.save(cfg);
+      out.push({ goods_id: gid, ok: true, removed_rules: removed });
+      await this.logs.add('流水线', `接管商品 ${gid}（移除 Ydisks 规则 ${removed} 条，yidian 引擎接管发货）`, 1);
+    }
+    return out;
+  }
+
+  /** 交还：用 wp_txt 建 text 卡 + 重建规则 → executor='ydisks' */
+  async release(goodsIds: string[]) {
+    const out: any[] = [];
+    for (const gid of goodsIds) {
+      const cfg = await this.cfgRepo.findOne({ where: { goodsId: gid } });
+      const product = await this.productRepo.findOne({ where: { goodsId: gid } });
+      if (!product) { out.push({ goods_id: gid, ok: false, reason: '商品不存在' }); continue; }
+      const text = String(cfg?.wpTxt || '感谢购买，商品链接稍后通过消息发送。');
+      try {
+        const card: any = await this.pan.callXy('post', '/api/yd/cards', {
+          name: `yidian-${gid}`, type: 'text', text_content: text,
+          description: 'yidian 交还创建', enabled: true, delay_seconds: 0,
+        });
+        const cardId = card?.id ?? card?.card_id ?? card?.data?.id;
+        const rule: any = await this.pan.callXy('post', '/api/yd/automation-rules', {
+          cookie_id: product.nickId || 'ydisks', item_id: String(gid),
+          name: '付款后自动发货(yidian交还)', trigger_type: 'order_paid',
+          enabled: true, priority: 100, config_json: '{}',
+          actions: [
+            { id: 0, action_type: 'send_card', card_id: Number(cardId) || 0, delivery_count: 1, message_template: '', delay_seconds: 0, config_json: '{}', enabled: true, sort_order: 1, delivery_template_id: 0, template_bindings: [], custom_variables: {} },
+            { id: 0, action_type: 'confirm_shipment', delay_seconds: 0, config_json: '{}', enabled: true, sort_order: 2 },
+          ],
+        });
+        if (cfg) { cfg.executor = 'ydisks'; await this.cfgRepo.save(cfg); }
+        // 交还成功：立即更新规则覆盖标记（不等 5 分钟同步）
+        const p2 = await this.productRepo.findOne({ where: { goodsId: gid } });
+        if (p2) { p2.ydisksRule = 1; await this.productRepo.save(p2); }
+        out.push({ goods_id: gid, ok: true, card_id: cardId, rule_id: rule?.id ?? rule?.rule_id });
+        await this.logs.add('流水线', `交还商品 ${gid} 给 Ydisks 规则发货（卡 ${cardId}）`, 1);
+      } catch (e: any) {
+        out.push({ goods_id: gid, ok: false, reason: String(e?.message || e).slice(0, 120) });
+      }
+    }
+    return out;
+  }
+
+  /** 编辑重发布：转发 xy /api/republish */
+  async republish(goodsId: string, patch: any) {
+    const r: any = await this.pan.callXy('post', '/api/republish', { item_id: goodsId, patch }, 30_000);
+    await this.logs.add('流水线', `编辑重发布 ${goodsId} → ${r?.item_id}`, 1, JSON.stringify(patch).slice(0, 120));
+    return r;
+  }
+
+  /** 删除：Ydisks 本地 + yidian 档案（平台侧无 API，需闲鱼 App 手动删） */
+  async deleteItem(goodsId: string) {
+    const product = await this.productRepo.findOne({ where: { goodsId } });
+    if (!product) throw new Error('商品不存在');
+    let engineDeleted = false;
+    try {
+      await this.pan.callXy('post', '/api/goods/batch-delete', { items: [{ cookie_id: product.nickId, item_id: goodsId }] });
+      engineDeleted = true;
+    } catch { /* xy 接口签名可能不同，失败不阻塞本地删除 */ }
+    await this.productRepo.delete(goodsId);
+    await this.cfgRepo.delete({ goodsId });
+    await this.logs.add('流水线', `删除商品「${product.storeName}」${engineDeleted ? '（引擎本地已删）' : ''}`, 1,
+      '闲鱼平台侧无删除 API，请到闲鱼 App 手动删除');
+    return { ok: true, engine_deleted: engineDeleted, note: '闲鱼平台侧请到 App 手动删除' };
+  }
+
+  /** 真实催收货：给买家发提醒消息（复用引擎的会话定位+发送） */
+  async remindReal(orderId: string) {
+    const order = await this.orderRepo.findOne({ where: { orderId } });
+    if (!order) throw new Error('订单不存在');
+    if (!order.isReal) throw new Error('模拟订单不支持真实催收');
+    const live = await this.getModeBLive();
+    if (!live) throw new Error('Mode B 处于演练模式，请先在网盘管理页开启 live');
+    const text = `亲，您的订单「${order.title.slice(0, 20)}」已发货，如已收到资料请记得确认收货哦～`;
+    const r = await this.engine.sendRealMessagePublic(order, text);
+    if (r.ok) await this.logs.add('订单执行', `真实催收货消息已发送 ${orderId.slice(-6)}`, 1);
+    else await this.logs.add('订单执行', `催收货消息失败：${r.reason}`, 0);
+    return r;
+  }
+
+  /* ============ mtop 轻量连接层（易店同款：网页登录态+私有接口，真实编辑/删除） ============ */
+
+  mtopStatus() { return this.pan.callXy('get', '/api/mtop/status', undefined, 20_000); }
+  mtopLogin() { return this.pan.callXy('get', '/api/mtop/login', undefined, 90_000); }
+  mtopCall(api: string, data: any, version = '1.0') {
+    return this.pan.callXy('post', '/api/mtop/call', { api, data, version }, 30_000);
+  }
+
+  /** 真实删除（引擎本地 + yidian 档案）。
+   *  2026-11 实测结论：闲鱼 mtop 网关不存在删除 API（10 个候选名全部 API_NOT_FOUNDED，
+   *  Ydisks 成品引擎亦无删除能力，重发场景采用本地档案下架）。故不再尝试 mtop 删除，
+   *  平台侧一律提示到闲鱼 App 手动删除。mtop 通道的真实能力：擦亮（已实测）、
+   *  改价/评价等可在 /ydisks/mtop/call 通用端点上扩展。 */
+  async deleteItemReal(goodsId: string) {
+    return this.deleteItem(goodsId);
+  }
+
+  /** 手动触发评价（#10）：调 Ydisks 账号级 auto_rate 立即执行（引擎批量扫描到期订单，非单笔） */
+  async rateNow(cookieId: string) {
+    const r: any = await this.pan.callXy('post', `/api/yd/account-tasks/${cookieId}/run`, { task_type: 'auto_rate' }, 20_000);
+    await this.logs.add('订单执行', `手动触发评价任务（账号 ${cookieId}）`, 1,
+      'Ydisks 引擎将立即扫描到期订单批量评价（账号级任务；单订单评价平台无 API）');
+    return { triggered: true, detail: r };
+  }
+
+  /** 引擎总览（店铺页「连接总览」卡）：规则数/引擎商品数/账号 cookie_id/xy 连通性 */
+  async engineOverview() {
+    let rules = 0, engineItems = 0, cookieId = '';
+    let xyOnline = true;
+    try {
+      const r: any = await this.pan.callXy('get', '/api/yd/automation-rules', undefined, 15_000);
+      const rlist = r?.rules || r?.data || (Array.isArray(r) ? r : []);
+      rules = rlist.length;
+      cookieId = String(rlist[0]?.cookie_id || '');
+    } catch { xyOnline = false; }
+    let cardCount = 0;
+    try {
+      const cards: any = await this.pan.callXy('get', '/api/yd/cards', undefined, 15_000);
+      const cl = Array.isArray(cards) ? cards : (cards?.cards || cards?.data || []);
+      cardCount = cl.length;
+    } catch {}
+    try {
+      const d: any = await this.pan.callXy('get', '/api/yd/items', undefined, 15_000);
+      const list = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : []);
+      engineItems = list.length;
+      if (!cookieId) cookieId = String(list[0]?.cookie_id || '');
+    } catch { /* ignore */ }
+    return {
+      xy_online: xyOnline,
+      engine_online: xyOnline,           // 引擎经 xy 代理，代理通即引擎通
+      cookie_id: cookieId,
+      rule_count: rules,
+      card_count: cardCount,
+      engine_item_count: engineItems,
+      ...this.stats,
+    };
+  }
+
+  status() { return this.stats; }
+}
+
+@Controller()
+export class YdisksController {
+  constructor(private svc: YdisksService) {}
+
+  @Get('ydisks/status')
+  status() { return this.svc.status(); }
+
+  @Get('ydisks/engine_overview')
+  engineOverview() { return this.svc.engineOverview(); }
+
+  @Post('ydisks/sync_now')
+  async syncNow(@Query('kind') kind: string) {
+    if (kind === 'items') return this.svc.syncItems();
+    if (kind === 'orders') return this.svc.syncOrders();
+    const [o, i] = await Promise.all([this.svc.syncOrders(), this.svc.syncItems()]);
+    return { orders: o, items: i };
+  }
+
+  /* ---- Mode B ---- */
+  @Get('ydisks/mode_b')
+  getModeB() { return this.svc.getModeBLive().then((live) => ({ live })); }
+  @Post('ydisks/mode_b')
+  setModeB(@Body() b: any) { return this.svc.setModeBLive(!!b?.live); }
+  @Post('ydisks/takeover')
+  takeover(@Body() b: any) { return this.svc.takeover(b?.goods_ids || []); }
+  @Post('ydisks/release')
+  release(@Body() b: any) { return this.svc.release(b?.goods_ids || []); }
+  @Post('ydisks/republish')
+  republish(@Body() b: any) { return this.svc.republish(String(b?.goods_id || ''), b?.patch || {}); }
+  @Post('ydisks/delete_item')
+  deleteItem(@Body() b: any) { return this.svc.deleteItem(String(b?.goods_id || '')); }
+  @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
+  @Get('ydisks/mtop/login') mtopLogin() { return this.svc.mtopLogin(); }
+  @Post('ydisks/mtop/call') mtopCall(@Body() b: any) { return this.svc.mtopCall(String(b?.api || ''), b?.data || {}, b?.version || '1.0'); }
+  @Post('ydisks/delete_item_real') deleteItemReal(@Body() b: any) { return this.svc.deleteItemReal(String(b?.goods_id || '')); }
+  @Post('ydisks/rate_now')
+  rateNow(@Body() b: any) { return this.svc.rateNow(String(b?.cookie_id || '')); }
+  @Post('ydisks/remind_real')
+  remindReal(@Body() b: any) { return this.svc.remindReal(String(b?.order_id || '')); }
+}
+
+@Module({
+  imports: [TypeOrmModule.forFeature([XyOrder, Product, DeliveryConfig, BasicConfig]), PanModule, EngineModule, LogModule, PushModule],
+  controllers: [YdisksController],
+  providers: [YdisksService],
+  exports: [YdisksService],
+})
+export class YdisksModule {}

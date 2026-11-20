@@ -1,0 +1,12 @@
+{
+  "name": "yidian-root",
+  "private": true,
+  "version": "0.1.0",
+  "description": "易店复刻 - 闲鱼自动发货管理系统",
+  "scripts": {
+    "dev": "pnpm --filter server dev & pnpm --filter web dev",
+    "dev:server": "pnpm --filter server dev",
+    "dev:web": "pnpm --filter web dev",
+    "build": "pnpm --filter server build && pnpm --filter web build"
+  }
+}

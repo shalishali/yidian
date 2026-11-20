@@ -1,0 +1,169 @@
+import {
+  Controller, Get, Post, Headers, Body, Res, Injectable, Module, OnModuleInit,
+  HttpException, HttpStatus,
+} from '@nestjs/common';
+import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import * as crypto from 'crypto';
+import { Product, DeliveryConfig, BasicConfig, OperationLog } from '../database/entities';
+import { LogService, LogModule } from './log.service';
+import { Public } from '../common/index';
+
+/**
+ * 批量上架流水线回写 —— Part 2（整合方案 4.2）
+ *
+ * xy 发布成功后 webhook POST 到这里，按 item_id upsert 商品档案：
+ *   product.goods_id = 闲鱼 item_id；delivery_config: diskType=1(网盘)、wp_txt=发货文案快照、
+ *   pan_fid/share_url 元数据、executor='ydisks'（Mode A：Ydisks 规则发货，yidian 引擎不介入）
+ */
+const DEFAULT_SECRET = process.env.PIPELINE_WEBHOOK_SECRET || '5fd803331c3c23dddc1c72d70a26c8fb';
+
+@Injectable()
+export class PipelineService implements OnModuleInit {
+  private recent: any[] = [];
+
+  constructor(
+    @InjectRepository(Product) private productRepo: Repository<Product>,
+    @InjectRepository(DeliveryConfig) private cfgRepo: Repository<DeliveryConfig>,
+    @InjectRepository(BasicConfig) private basicRepo: Repository<BasicConfig>,
+    @InjectRepository(OperationLog) private opRepo: Repository<OperationLog>,
+    private logs: LogService,
+  ) {}
+
+  async onModuleInit() {
+    // webhook secret 落 KV（与 xy shelf/config.json 的 webhook.secret 保持一致）
+    const row = await this.basicRepo.findOne({ where: { key: 'pipeline_webhook_secret' } });
+    if (!row) {
+      await this.basicRepo.save(this.basicRepo.create({ key: 'pipeline_webhook_secret', value: JSON.stringify(DEFAULT_SECRET) }));
+    }
+    // 启动时展示最近回写（从操作日志捞最近 20 条 pipeline 记录）
+    const rows = await this.opRepo.find({
+      where: { module: '流水线' },
+      order: { id: 'DESC' },
+      take: 20,
+    });
+    this.recent = rows.map((r) => ({ id: r.id, action: r.action, ok: r.ok, detail: r.detail, created_at: r.createdAt }));
+  }
+
+  private async secret(): Promise<string> {
+    const row = await this.basicRepo.findOne({ where: { key: 'pipeline_webhook_secret' } });
+    if (!row) return DEFAULT_SECRET;
+    try {
+      const v = JSON.parse(row.value);
+      return String(v);
+    } catch {
+      return row.value;
+    }
+  }
+
+  /**
+   * webhook 入口（controller 用 @Res 直控 HTTP 状态码）：
+   * 失败返回真实 401/400，让 xy 侧能感知（包络统一 HTTP 200 会造成失败静默）。
+   */
+  async callbackSafe(headers: Record<string, string>, body: any): Promise<{ httpStatus: number; payload: any }> {
+    try {
+      const data = await this.callback(headers, body);
+      return { httpStatus: 200, payload: { status: 200, msg: 'success', data } };
+    } catch (e: any) {
+      const code = e instanceof HttpException ? e.getStatus() : 500;
+      const msg = e instanceof HttpException ? String((e.getResponse() as any)?.message || e.message) : String(e?.message || '内部错误');
+      return { httpStatus: code >= 400 && code < 600 ? code : 500, payload: { status: code, msg } };
+    }
+  }
+
+  async callback(headers: Record<string, string>, body: any) {
+    // secret 校验（header 或 body.secret 二选一）
+    const expected = await this.secret();
+    const got = headers['x-webhook-secret'] || body?.secret || '';
+    const a = crypto.createHash('sha256').update(String(got)).digest();
+    const b = crypto.createHash('sha256').update(expected).digest();
+    if (!got || !crypto.timingSafeEqual(a, b)) {
+      throw new HttpException('webhook secret 校验失败', HttpStatus.UNAUTHORIZED);
+    }
+
+    const itemId = String(body?.item_id || '');
+    if (!itemId) throw new HttpException('缺少 item_id', HttpStatus.BAD_REQUEST);
+    // restock 重发回写：旧商品自动下架（新 item_id 照常建档）
+    const oldItemId = String(body?.old_item_id || '');
+    if (oldItemId && oldItemId !== itemId) {
+      const oldP = await this.productRepo.findOne({ where: { goodsId: oldItemId } });
+      if (oldP && oldP.itemStatus === 1) {
+        oldP.itemStatus = 0;
+        oldP.isShow = 0;
+        await this.productRepo.save(oldP);
+        await this.logs.add('流水线', `售罄重发：旧商品「${oldP.storeName}」已下架`, 1, `${oldItemId} → ${itemId}`);
+      }
+    }
+    const title = String(body?.title || body?.name || `流水线商品 ${itemId}`);
+    const price = Number(body?.price || 0);
+    const wpTxt = String(body?.delivery_text || '');
+    const images: string[] = Array.isArray(body?.images) ? body.images.filter(Boolean) : [];
+
+    // upsert 商品档案（店铺归属用占位账号 ydisks，列表展示"Ydisks 托管"）
+    let product = await this.productRepo.findOne({ where: { goodsId: itemId } });
+    if (!product) {
+      product = this.productRepo.create({
+        goodsId: itemId, nickId: 'ydisks', storeName: title, picUrl: images[0] || '',
+      });
+    }
+    product.nickId = product.nickId || 'ydisks';
+    product.storeName = title;
+    product.price = price;
+    if (images.length) {
+      product.picUrl = images[0];
+      product.sliderImage = images;
+    }
+    product.itemStatus = 1;
+    product.isShow = 1;
+    product.isVirtual = 1;
+    await this.productRepo.save(product);
+
+    // upsert 发货配置（executor=ydisks：engine 跳过，Ydisks 规则发货）
+    let cfg = await this.cfgRepo.findOne({ where: { goodsId: itemId } });
+    if (!cfg) cfg = this.cfgRepo.create({ goodsId: itemId, nickId: product.nickId });
+    cfg.diskType = 1; // 网盘通道
+    if (wpTxt) cfg.wpTxt = wpTxt;
+    cfg.panFid = String(body?.quark_fid || '') || cfg.panFid;
+    cfg.shareUrl = String(body?.share_url || '') || cfg.shareUrl;
+    cfg.executor = String(body?.executor || 'ydisks') === 'yidian' ? 'yidian' : 'ydisks'; // Mode B 发布可带 executor
+    await this.cfgRepo.save(cfg);
+
+    const rec = {
+      action: `回写商品「${title}」 item_id=${itemId} ¥${price}`,
+      ok: 1,
+      detail: `share=${cfg.shareUrl || '无'} passcode=${String(body?.passcode || '无')} card_id=${body?.card_id ?? '-'} rule_id=${body?.rule_id ?? '-'}`,
+      created_at: new Date().toISOString(),
+    };
+    await this.logs.add('流水线', rec.action, 1, rec.detail);
+    this.recent.unshift(rec);
+    this.recent = this.recent.slice(0, 50);
+    return { ok: true, goods_id: itemId };
+  }
+
+  status() {
+    return { recent: this.recent, count: this.recent.length };
+  }
+}
+
+@Controller()
+export class PipelineController {
+  constructor(private svc: PipelineService) {}
+
+  @Public()
+  @Post('pipeline/callback')
+  async callback(@Headers() headers: Record<string, string>, @Body() body: any, @Res() res: any) {
+    const r = await this.svc.callbackSafe(headers, body);
+    res.status(r.httpStatus).json(r.payload);
+  }
+
+  @Get('pipeline/status')
+  status() { return this.svc.status(); }
+}
+
+@Module({
+  imports: [TypeOrmModule.forFeature([Product, DeliveryConfig, BasicConfig, OperationLog]), LogModule],
+  controllers: [PipelineController],
+  providers: [PipelineService],
+  exports: [PipelineService],
+})
+export class PipelineModule {}

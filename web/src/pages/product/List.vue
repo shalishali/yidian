@@ -1,0 +1,392 @@
+<template>
+  <div class="yd-page">
+    <div class="yd-card">
+      <!-- 页签统计 -->
+      <el-tabs v-model="activeType" @tab-change="load(1)">
+        <el-tab-pane name="0">
+          <template #label>全部 <el-badge :value="header.total" type="info" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="1">
+          <template #label>出售中 <el-badge :value="header.selling" type="success" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="2">
+          <template #label>已下架 <el-badge :value="header.offshelf" type="info" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="4">
+          <template #label>已售罄 <el-badge :value="header.soldout" type="danger" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="5">
+          <template #label>已配置发货 <el-badge :value="header.configured" type="success" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="6">
+          <template #label>未配置发货 <el-badge :value="header.unconfigured" type="warning" /></template>
+        </el-tab-pane>
+        <el-tab-pane name="7">
+          <template #label>定时上架 <el-badge :value="header.scheduled" type="warning" /></template>
+        </el-tab-pane>
+      </el-tabs>
+
+      <div class="yd-toolbar">
+        <el-input v-model="query.store_name" placeholder="搜索商品标题" clearable style="width:240px" @keyup.enter="load(1)" />
+        <el-select v-model="query.nick" placeholder="全部店铺" clearable style="width:170px" @change="load(1)">
+          <el-option v-for="s in shops" :key="s.zhanghu" :label="s.name" :value="s.zhanghu" />
+        </el-select>
+        <el-button type="primary" :icon="Search" @click="load(1)">查询</el-button>
+        <el-button :icon="Refresh" :loading="syncing" @click="syncNow">同步商品</el-button>
+        <div class="grow"></div>
+        <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
+      </div>
+
+      <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail">
+        <el-table-column label="商品" min-width="300">
+          <template #default="{ row }">
+            <div style="display:flex;gap:10px;align-items:center;cursor:pointer;">
+              <el-image :src="row.picUrl" fit="cover" style="width:52px;height:52px;border-radius:8px;flex-shrink:0;" :preview-src-list="row.slider_image">
+                <template #error><div style="width:52px;height:52px;border-radius:8px;background:#F0EFFA;display:grid;place-items:center;color:#B8BDD4;"><el-icon><Picture /></el-icon></div></template>
+                <template #placeholder><div style="width:52px;height:52px;border-radius:8px;background:#F0EFFA;"></div></template>
+              </el-image>
+              <div style="min-width:0;">
+                <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ row.store_name }}</div>
+                <div style="color:#9A9EB8;font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" :title="row.store_info">
+                  {{ (row.store_info || '').slice(0, 40) }}{{ (row.store_info || '').length > 40 ? '…' : '' }}
+                </div>
+                <div style="color:#B8BDD4;font-size:11px;margin-top:2px;">
+                  {{ row.dianpu.name }} · {{ fmtTime(row.created_at) }}
+                </div>
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="价格" width="120">
+          <template #default="{ row }">
+            <div style="color:#E8734A;font-weight:700;">¥{{ row.price }}</div>
+            <div v-if="row.groupon_price != null" style="font-size:12px;color:#0FA36B;">免拼 ¥{{ row.groupon_price }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="库存" width="80">
+          <template #default="{ row }">
+            <span :style="row.quan <= 0 ? 'color:#F56C6C;font-weight:700' : ''">{{ row.quan }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="发货配置" width="120">
+          <template #default="{ row }">
+            <el-tag v-if="row.executor === 'ydisks' && row.ydisks_rule" effect="dark" size="small" style="background:#0FA36B;border:none;">
+              Ydisks 规则发货
+            </el-tag>
+            <el-tooltip v-else-if="row.executor === 'ydisks'" content="该商品在 Ydisks 侧无自动发货规则，订单来了两边引擎都不会发货：请到 xy 控制台补建规则，或在下方「更多」里接管由 yidian 发货" placement="top">
+              <el-tag type="danger" effect="dark" size="small">⚠ 无人发货</el-tag>
+            </el-tooltip>
+            <el-tag v-else :type="row.has_config ? 'success' : 'warning'" effect="light" size="small">
+              {{ row.has_config ? '已配置' : '未配置' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="88">
+          <template #default="{ row }">
+            <el-tag v-if="row.itemStatus === 1 && row.quan > 0" type="success" size="small">出售中</el-tag>
+            <el-tag v-else-if="row.itemStatus === 0" type="info" size="small">已下架</el-tag>
+            <el-tag v-else type="danger" size="small">已售罄</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="270" fixed="right">
+          <template #default="{ row }">
+            <template v-if="!isReal(row)">
+              <el-button link type="primary" size="small" @click="openDelivery(row)">发货配置</el-button>
+              <el-button link type="primary" size="small" @click="$router.push('/product/edit?id=' + row.goods_id)">编辑</el-button>
+              <el-dropdown trigger="click" @command="(cmd) => onMore(cmd, row)" style="margin-left:8px;">
+                <el-button link type="primary" size="small">更多<el-icon><ArrowDown /></el-icon></el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="groupon">设置免拼价</el-dropdown-item>
+                    <el-dropdown-item command="polishing">擦亮</el-dropdown-item>
+                    <el-dropdown-item v-if="row.itemStatus === 1" command="off">下架</el-dropdown-item>
+                    <el-dropdown-item v-else command="on">上架</el-dropdown-item>
+                    <el-dropdown-item command="delete" divided style="color:#F56C6C;">删除</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </template>
+            <template v-else>
+              <!-- 真实闲鱼商品：Mode B 操作集 -->
+              <el-button link type="primary" size="small" @click="openDelivery(row)">发货配置</el-button>
+              <el-button link type="primary" size="small" @click="openRepublish(row)">编辑重发布</el-button>
+              <el-dropdown trigger="click" @command="(cmd) => onRealMore(cmd, row)" style="margin-left:8px;">
+                <el-button link type="primary" size="small">更多<el-icon><ArrowDown /></el-icon></el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item v-if="row.executor !== 'yidian'" command="takeover">接管发货（yidian 引擎）</el-dropdown-item>
+                    <el-dropdown-item v-else command="release">交还 Ydisks 规则发货</el-dropdown-item>
+                    <el-dropdown-item command="realDelete" divided style="color:#F56C6C;">删除（引擎本地+档案）</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </template>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="yd-pager">
+        <el-pagination background layout="total, prev, pager, next" :total="count" :page-size="query.limit" v-model:current-page="query.page" @current-change="load()" />
+      </div>
+    </div>
+
+    <!-- 免拼价弹窗 -->
+    <el-dialog v-model="grouponVisible" title="设置免拼 / 小刀价" width="420px">
+      <el-alert type="info" :closable="false" style="margin-bottom:14px;"
+        title="买家议价 ≤ 该价格时自动接受并立即发货；留空表示取消免拼。" />
+      <el-input-number v-model="grouponPrice" :min="0" :precision="1" :step="0.5" style="width:100%" placeholder="如 0.5" />
+      <template #footer>
+        <el-button @click="grouponVisible = false">取消</el-button>
+        <el-button type="primary" :loading="grouponSaving" @click="saveGroupon">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 真实商品编辑重发布弹窗（Mode B） -->
+    <el-dialog v-model="republishVisible" title="编辑重发布（真实闲鱼商品）" width="560px">
+      <el-alert type="warning" :closable="false" style="margin-bottom:14px;"
+        title="闲鱼无原地编辑接口——重发布会以新参数上架一个新商品，旧商品仍在闲鱼在售（请稍后到闲鱼 App 删除）。" />
+      <el-form label-width="90px">
+        <el-form-item label="标题">
+          <el-input v-model="republishForm.title" maxlength="30" show-word-limit />
+        </el-form-item>
+        <el-form-item label="价格(元)">
+          <el-input-number v-model="republishForm.price" :min="0.01" :precision="2" />
+        </el-form-item>
+        <el-form-item label="描述">
+          <el-input v-model="republishForm.description" type="textarea" :rows="5" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="republishVisible = false">取消</el-button>
+        <el-button type="primary" :loading="republishing" @click="doRepublish">确认重发布</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 商品详情抽屉 -->
+    <el-drawer v-model="detailVisible" title="商品详情" size="600px">
+      <div v-if="detailRow" v-loading="detailLoading">
+        <div style="display:flex;gap:14px;margin-bottom:16px;">
+          <el-image :src="detailRow.picUrl" fit="cover" style="width:100px;height:100px;border-radius:10px;flex-shrink:0;" :preview-src-list="detailRow.slider_image" />
+          <div style="min-width:0;">
+            <div style="font-weight:700;font-size:15px;">{{ detailRow.store_name }}</div>
+            <div style="color:#E8734A;font-weight:700;font-size:20px;margin-top:4px;">¥{{ detailRow.price }}</div>
+            <div v-if="detailRow.groupon_price != null" style="font-size:12px;color:#0FA36B;">免拼价 ¥{{ detailRow.groupon_price }}</div>
+            <div style="color:#9A9EB8;font-size:12px;margin-top:4px;">ID: {{ detailRow.goods_id }} · {{ detailRow.dianpu?.name }}</div>
+          </div>
+        </div>
+
+        <el-descriptions :column="2" border size="small">
+          <el-descriptions-item label="状态">
+            <el-tag :type="detailRow.itemStatus === 1 ? 'success' : 'info'" size="small">{{ detailRow.itemStatus === 1 ? '在售' : '下架' }}</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="库存">{{ detailRow.quan }}</el-descriptions-item>
+          <el-descriptions-item label="虚拟商品">{{ detailRow.is_virtual ? '是' : '否' }}</el-descriptions-item>
+          <el-descriptions-item label="运费">¥{{ detailRow.freight || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="曝光">{{ detailRow.exposureNum || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="浏览">{{ detailRow.browseCount || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="想要">{{ detailRow.wantNum || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="发货配置">
+            <el-tag v-if="detailRow.ydisks_rule" type="success" size="small">Ydisks 规则</el-tag>
+            <el-tag v-else-if="detailRow.executor === 'yidian'" type="warning" size="small">yidian 引擎</el-tag>
+            <el-tag v-else type="danger" size="small">无</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="自动擦亮">{{ detailRow.polishing_open ? '✅ ' + detailRow.polishing_time : '❌' }}</el-descriptions-item>
+          <el-descriptions-item label="定时发布">{{ detailRow.dsfabu_open ? '✅ ' + detailRow.dsfabu_time : '❌' }}</el-descriptions-item>
+        </el-descriptions>
+
+        <div v-if="detailRow.store_info" style="margin-top:16px;">
+          <div style="font-weight:600;margin-bottom:8px;">商品简介</div>
+          <pre style="white-space:pre-wrap;background:#F7F7FD;border-radius:10px;padding:14px;font-size:13px;line-height:1.8;margin:0;max-height:300px;overflow-y:auto;">{{ detailRow.store_info }}</pre>
+        </div>
+
+        <div v-if="detailDelivery" style="margin-top:16px;">
+          <div style="font-weight:600;margin-bottom:8px;">发货内容</div>
+          <pre style="white-space:pre-wrap;background:#F0FAF5;border-radius:10px;padding:14px;font-size:13px;line-height:1.8;margin:0;max-height:200px;overflow-y:auto;">{{ detailDelivery }}</pre>
+        </div>
+      </div>
+    </el-drawer>
+
+    <DeliveryDrawer ref="deliveryRef" @saved="refresh" />
+  </div>
+</template>
+
+<script setup>
+import { reactive, ref, onMounted } from 'vue';
+import { Search, Plus, Refresh } from '@element-plus/icons-vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import http from '../../api';
+import DeliveryDrawer from './DeliveryDrawer.vue';
+
+const activeType = ref('0');
+const query = reactive({ page: 1, limit: 10, type: 0, store_name: '', nick: '' });
+const rows = ref([]);
+const count = ref(0);
+const header = ref({ total: 0 });
+const shops = ref([]);
+const loading = ref(false);
+
+// 商品详情抽屉
+const detailVisible = ref(false);
+const detailRow = ref(null);
+const detailLoading = ref(false);
+const detailDelivery = ref('');
+const fmtTime = (t) => (t ? new Date(t).toLocaleDateString('zh-CN') : '—');
+async function showDetail(row, _col, event) {
+  // 点了按钮/下拉/链接不弹详情（让按钮自己的动作执行）
+  if (event?.target?.closest('button') || event?.target?.closest('.el-dropdown')
+    || event?.target?.closest('.el-button') || event?.target?.closest('a')
+    || event?.target?.closest('.el-image')) {
+    return;
+  }
+  detailRow.value = row;
+  detailVisible.value = true;
+  detailLoading.value = true;
+  detailDelivery.value = '';
+  try {
+    const d = await http.get('/product/product/' + row.goods_id);
+    const dc = d?.delivery_config || {};
+    detailDelivery.value = dc.wp_txt || dc.wpTxt || '';
+  } catch { /* ignore */ } finally { detailLoading.value = false; }
+}
+
+const grouponVisible = ref(false);
+const grouponSaving = ref(false);
+const grouponPrice = ref(null);
+let grouponGoods = null;
+const deliveryRef = ref();
+
+async function load(page) {
+  if (page) query.page = page;
+  query.type = activeType.value;
+  loading.value = true;
+  try {
+    const d = await http.get('/product/product', { params: query });
+    rows.value = d.list;
+    count.value = d.count;
+  } finally { loading.value = false; }
+}
+
+const syncing = ref(false);
+async function syncNow() {
+  syncing.value = true;
+  try {
+    const d = await http.post('/ydisks/sync_now?kind=items', null, { timeout: 300000 });
+    const n = ((d || {}).items || {}).synced || 0;
+    ElMessage.success('同步完成：' + n + ' 个商品');
+    loadHeader();
+    load();
+  } catch (e) {
+    ElMessage.error('同步失败：' + String(e?.message || e).slice(0, 80));
+  } finally { syncing.value = false; }
+}
+
+async function refresh() {
+  await Promise.all([load(), loadHeader()]);
+}
+
+async function loadHeader() {
+  header.value = await http.get('/product/product/type_header', {
+    params: { store_name: query.store_name },
+  });
+}
+
+function openDelivery(row) {
+  deliveryRef.value.open(row.goods_id, row.store_name);
+}
+
+async function onMore(cmd, row) {
+  if (cmd === 'groupon') {
+    grouponGoods = row;
+    grouponPrice.value = row.groupon_price;
+    grouponVisible.value = true;
+  } else if (cmd === 'polishing') {
+    await http.post(`/product/product/polishing/${row.goods_id}`);
+    ElMessage.success('已擦亮置顶');
+  } else if (cmd === 'off') {
+    await http.post(`/product/product/off_shelf/${row.goods_id}`);
+    ElMessage.success('已下架'); refresh();
+  } else if (cmd === 'on') {
+    await http.post(`/product/product/on_shelf/${row.goods_id}`);
+    ElMessage.success('已上架'); refresh();
+  } else if (cmd === 'delete') {
+    await ElMessageBox.confirm(`确定删除「${row.store_name}」？发货配置将一并删除`, '删除商品', { type: 'warning' });
+    await http.delete(`/product/product/delete/${row.goods_id}/delete`);
+    ElMessage.success('已删除'); refresh();
+  }
+}
+
+async function saveGroupon() {
+  grouponSaving.value = true;
+  try {
+    await http.put(`/product/product/set_groupon/${grouponGoods.goods_id}/${encodeURIComponent(grouponGoods.nick_id)}`, null, {
+      params: grouponPrice.value == null ? {} : { price: grouponPrice.value },
+    });
+    ElMessage.success('免拼价已保存');
+    grouponVisible.value = false;
+    refresh();
+  } finally {
+    grouponSaving.value = false;
+  }
+}
+
+/* ============ 真实商品（Mode B）操作 ============ */
+const isReal = (row) => /^[0-9]{8,}$/.test(row.goods_id);
+
+const republishVisible = ref(false);
+const republishing = ref(false);
+const republishForm = reactive({ goods_id: '', title: '', price: 0, description: '' });
+
+function openRepublish(row) {
+  Object.assign(republishForm, {
+    goods_id: row.goods_id, title: row.store_name, price: row.price, description: '',
+  });
+  republishVisible.value = true;
+}
+
+async function doRepublish() {
+  republishing.value = true;
+  try {
+    const patch = {};
+    if (republishForm.title) patch.title = republishForm.title;
+    if (republishForm.price > 0) patch.price = republishForm.price;
+    if (republishForm.description) patch.description = republishForm.description;
+    const r = await http.post('/ydisks/republish', { goods_id: republishForm.goods_id, patch });
+    ElMessage.success(`重发布成功，新商品ID ${String(r.item_id).slice(-6)}；旧品请到闲鱼 App 删除`);
+    republishVisible.value = false;
+    refresh();
+  } finally { republishing.value = false; }
+}
+
+async function onRealMore(cmd, row) {
+  if (cmd === 'takeover') {
+    await ElMessageBox.confirm(
+      `接管「${row.store_name}」？将删除该商品的 Ydisks 自动发货规则（防双发），此后由 yidian 引擎按黑名单/限购/卡卷/网盘模板真实发货。首次建议保持演练模式观察日志。`,
+      '接管发货', { type: 'warning' },
+    );
+    const r = await http.post('/ydisks/takeover', { goods_ids: [row.goods_id] });
+    ElMessage.success(`接管成功（移除规则 ${r[0]?.removed_rules ?? 0} 条）`);
+    refresh();
+  } else if (cmd === 'release') {
+    await ElMessageBox.confirm('交还 Ydisks 规则发货？将用当前发货配置新建卡+规则。', '交还', { type: 'info' });
+    const r = await http.post('/ydisks/release', { goods_ids: [row.goods_id] });
+    if (r[0]?.ok) ElMessage.success('已交还 Ydisks 规则发货');
+    else ElMessage.error('交还失败：' + (r[0]?.reason || '未知'));
+    refresh();
+  } else if (cmd === 'realDelete') {
+    // 2026-11 实测：闲鱼 mtop 网关无删除 API（候选名全 NOT_FOUNDED，Ydisks 引擎亦无此能力），
+    // 统一走 引擎本地+档案 删除；平台侧需闲鱼 App 手动删
+    await ElMessageBox.confirm(
+      `删除「${row.store_name}」？将删除 Ydisks 引擎本地记录与本地档案（含发货配置）。⚠ 闲鱼平台无删除接口，在售商品请稍后到闲鱼 App 手动删除。`,
+      '删除真实商品（本地+档案）', { type: 'warning', confirmButtonText: '确认删除' },
+    );
+    const r = await http.post('/ydisks/delete_item_real', { goods_id: row.goods_id });
+    ElMessage.success(r.engine_deleted ? '已删除引擎本地+档案（平台侧请到闲鱼 App 手动删）' : '本地档案已删（引擎侧失败，见日志）');
+    refresh();
+  }
+}
+
+onMounted(async () => {
+  shops.value = await http.get('/home/getdianpu');
+  await refresh();
+});
+</script>
