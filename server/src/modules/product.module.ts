@@ -96,6 +96,7 @@ export class ProductService {
         exposureNum: p.exposure, browseCount: p.browse, wantNum: p.wantNum,
         itemStatus: p.itemStatus, is_show: p.isShow,
         groupon_price: p.grouponPrice,
+      publish_time: p.publishTime || null,
         has_config: configured.has(p.goodsId),
         executor: executorMap.get(p.goodsId) || null,
         ydisks_rule: !!p.ydisksRule,

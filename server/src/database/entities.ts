@@ -123,6 +123,8 @@ export class Product {
   limitNum: number;
   @Column({ type: 'real', nullable: true })
   grouponPrice: number;              // 免拼/小刀价（null=未设置）
+  @Column({ type: 'text', nullable: true })
+  publishTime: string;               // 闲鱼上架时间（来源：xy items.json 档案的 created）
   @CreateDateColumn()
   createdAt: Date;
   @UpdateDateColumn()

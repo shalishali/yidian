@@ -57,10 +57,11 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="价格" width="120">
+        <el-table-column label="价格" width="130">
           <template #default="{ row }">
             <div style="color:#E8734A;font-weight:700;">¥{{ row.price }}</div>
             <div v-if="row.groupon_price != null" style="font-size:12px;color:#0FA36B;">免拼 ¥{{ row.groupon_price }}</div>
+            <div v-if="row.publish_time" style="font-size:11px;color:#9A9EB8;margin-top:2px;" title="上架时间">🕐 {{ row.publish_time.slice(5, 16) }}</div>
           </template>
         </el-table-column>
         <el-table-column label="库存" width="80">

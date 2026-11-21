@@ -172,6 +172,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         if (!p) continue;
         p.storeName = String(it.title || it.name || p.storeName || goodsId);
         if (it.description) p.storeInfo = String(it.description);
+        if (it.created) p.publishTime = String(it.created).slice(0, 19);   // 上架时间：xy 档案 created
         p.nickId = String(it.cookie_id || p.nickId || 'ydisks');
         const price = Number(it.price) || 0;
         if (price > 0) p.price = price;

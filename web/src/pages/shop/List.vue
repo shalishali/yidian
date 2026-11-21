@@ -10,6 +10,8 @@
               <span class="tag-dot">{{ mtop.loggedIn ? '已登录 · mtop 通道可用' : '未登录' }}</span>
             </el-tag>
             <el-button v-if="!mtop.loggedIn" size="small" type="primary" :loading="mtopLoading" @click="mtopLogin">扫码登录</el-button>
+            <!-- 令牌活着≠网页会话活着：商品编辑等 pc 接口需完整会话，随时可重新扫码刷新 -->
+            <el-button v-else size="small" type="warning" plain :loading="mtopLoading" @click="mtopLogin">重新扫码（刷新网页会话）</el-button>
           </div>
           <div v-if="mtopGenerating" style="margin-top:12px;display:flex;flex-direction:column;align-items:center;gap:10px;">
             <div style="width:280px;height:280px;border:1px dashed #c9cbe0;border-radius:12px;display:grid;place-items:center;background:#FBFBFE;">
