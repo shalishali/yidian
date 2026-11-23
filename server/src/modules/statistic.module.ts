@@ -108,8 +108,15 @@ export class StatisticService {
     this.scope(paidQb, start, end, q.account);
     paidQb.andWhere('o.orderStatus IN (:...st)', { st: PAID });
     const paid = await paidQb.getMany();
-    const pending = await qb().where('o.orderStatus = 1').getCount();
-    const refunding = await qb().where('o.orderStatus = 5').getCount();
+    // 待发货/退款中是"当前状态"指标: 只套店铺筛选，不套时间窗——
+    // 否则选"今日"会看不到昨日遗留的待发单，漏发风险比口径不一致更糟
+    const stateQb = (st: number) => {
+      const b = this.orderRepo.createQueryBuilder('o').where('o.orderStatus = :st', { st });
+      if (q.account && q.account !== 'ALL') b.andWhere('o.shopNick = :acc', { acc: q.account });
+      return b.getCount();
+    };
+    const pending = await stateQb(1);
+    const refunding = await stateQb(5);
     return {
       order_count: paid.length,
       sales_amount: Math.round(paid.reduce((s, o) => s + o.money, 0) * 100) / 100,

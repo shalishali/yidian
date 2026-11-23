@@ -77,11 +77,19 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     try {
       // 翻页拉取（每页 20，最多 15 页 = 300 单）
       const all: any[] = [];
+      let engineTotal = 0;
       for (let page = 1; page <= 15; page++) {
         const d: any = await this.pan.callXy('get', `/api/yd/orders?page=${page}&page_size=20`);
+        if (page === 1) engineTotal = Number(d?.total) || 0;
         const list = Array.isArray(d?.data) ? d.data : [];
         all.push(...list);
         if (list.length < 20 || all.length >= (d?.total || 0)) break;
+      }
+      // 截断告警: 引擎订单总数超过拉取上限时最早的旧单不会同步——记日志+推送，不再静默漏单
+      if (engineTotal > all.length) {
+        const msg = `引擎订单 ${engineTotal} 单 > 本次同步 ${all.length} 单，最早 ${engineTotal - all.length} 单未同步`;
+        await this.logs.add('系统', '⚠ 订单同步截断', 0, msg);
+        this.push.send('⚠ 订单同步截断', msg).catch(() => {});
       }
       for (const o of all) {
         const orderId = String(o.order_id || o.orderId || '');
@@ -189,7 +197,12 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         } else if (p.isVirtual === 1 && !p.quan) {
           p.quan = 1;   // 虚拟资料可无限卖：档案无量时默认可售 1，避免库存列显示 0 造成"售罄"错觉
         }
-        if (Number(it.knife_price) > 0) p.grouponPrice = Number(it.knife_price);
+        // 档案同步: knife_price 字段存在(含 0)就无条件覆盖——只升不降会让已取消的小刀价
+        // 在下轮同步复活，叠加自动接受把本该失败的小刀单按过期价放行；字段缺省才保留本地值
+        if (it.knife_price !== undefined && it.knife_price !== null && it.knife_price !== '') {
+          const kp = Number(it.knife_price) || 0;
+          p.grouponPrice = kp > 0 ? kp : null;   // 0/null = 已取消 → 清空，与手动设置null同语义
+        }
         if (nocargo && !skipDelist) { p.itemStatus = 0; p.isShow = 0; }   // xy 标记无货 → 本地档案下架（mtop 模式跳过）
         await this.productRepo.save(p);
 
