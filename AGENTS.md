@@ -84,3 +84,11 @@
 - `delivery_config`：goodsId, panFid, wpTxt(发货文案)
 - `operation_log`：操作审计
 - 注意：错误响应统一 HTTP 200 + {status, msg}（http-exception.filter），前端按 status!==200 报错
+
+## 2026-11-24 安全加固批 (f49d2f1)
+- **synchronize 已关**: TypeORM 不再自动改生产表。改实体结构时 → 手写 SQL 部署, 或 `DB_SYNC=1` 重启一次再改回
+- **webhook 密钥**: 存 yidian basic_config `pipeline_webhook_secret` + xy shelf/config.json `webhook.secret` 两处, 必须同步。轮换: 设 PIPELINE_WEBHOOK_SECRET 环境变量重启 yidian, 再同步 xy config.json 重启 webui
+- **cdk_card.cardNo 唯一索引**: 并发导入重复卡会被 DB 拒绝
+- **JWT 7 天**: 管理端一周需重新登录一次
+- **webui 防爆破**: 连错 5 次锁 5 分钟(内存计数, 重启 webui 清零)
+- shop 表当前为空(店铺在引擎侧), tokenKeepalive 探测无对象——加店铺后离线告警自动生效
