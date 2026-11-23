@@ -22,6 +22,6 @@ async function bootstrap() {
   const port = Number(process.env.PORT || 3001);
   await app.listen(port);
   console.log(`[yidian] API 服务已启动: http://127.0.0.1:${port}/adminapi`);
-  console.log(`[yidian] 默认账号: admin / 123456`);
+  // 审查修复(P0): 不再打印默认口令到日志——seed 只在库为空时建默认号，且日志常被收集
 }
 bootstrap();

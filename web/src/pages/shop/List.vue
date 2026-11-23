@@ -164,14 +164,13 @@ async function mtopLogin() {
   mtopError.value = '';
   try {
     stopMtopTimers();
-    await loadMtop();
-    if (mtop.value.loggedIn) { ElMessage.success('已处于登录态，无需扫码'); return; }
+    // 不再按令牌状态拦截：令牌活着≠网页会话活着（pc.* 编辑/详情接口需完整会话），
+    // 「重新扫码」入口就是为强刷会话准备的，永远允许出码。
     const d = await http.get('/ydisks/mtop/login', { timeout: 90000 });
     if (!d) {
       mtopError.value = 'xy 代理无响应（mtop agent 可能未启动或超时），请确认 xy 控制台在线后重试';
       return;
     }
-    if (d.loggedIn) { ElMessage.success('已处于登录态'); loadMtop(); return; }
     if (!d.codeContent && !d.png_b64) {
       mtopError.value = String(d.error || 'mtop 代理返回异常');
       return;

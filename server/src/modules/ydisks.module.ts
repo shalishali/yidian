@@ -102,7 +102,13 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         row.pay = row.money;
         row.totalNum = Number(o.quantity ?? row.totalNum ?? 1) || 1;
         row.skuZhi = String(o.spec_value || o.spec_name || row.skuZhi || '');
-        if (st !== undefined) row.orderStatus = st;
+        // 审查修复(P1): 平台滞后状态不得回退本地已推进的状态——
+        // 曾致"已发货(2)/已收货(3)被滞后同步打回待发货(1)→运营人工补发=双发"。
+        // 4(黑名单关单)是本地终态永不被平台覆盖; 其余只允许状态前进。
+        if (st !== undefined) {
+          if (row.orderStatus === 4) { /* 本地关单终态，保持 */ }
+          else if (st > row.orderStatus || row.orderStatus <= 1) row.orderStatus = st;
+        }
         row.isBargain = Number(o.is_bargain) ? 1 : (row.isBargain || 0);
         row.isReal = 1;  // 同步来源即真实订单
         row.shopNick = String(o.cookie_id || row.shopNick || 'ydisks');
@@ -135,8 +141,10 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
       this.stats.orders_synced = synced;
       this.stats.new_orders_total += fresh;
       this.stats.last_error = null;
-      if (fresh > 0 && !this.running) {
+      if (fresh > 0) {
         // 自适应加速：发现新单后 1.5s 立即复查（连单场景缩短 Mode B 响应）
+        // 审查修复(P1): 原条件 !this.running 在 running=true 的 try 块内恒假(死代码)；
+        // 移除该条件——syncOrders 入口的 running 守卫已防重入。
         setTimeout(() => this.syncOrders().catch(() => {}), 1_500);
       }
       return { synced, fresh };
@@ -268,9 +276,12 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         list = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : []);
       } else {
         // mtop 全量模式：不在闲鱼在售名单的旧档案标下架（引擎残留的已删/仓库商品）
+        // 审查修复(P1): L 前缀本地商品不参与此判定——闲鱼名单永远不含本地商品，
+        // 曾致新建本地商品每轮同步被静默下架。
         const live = new Set(list.map((x: any) => String(x.item_id || x.itemId || '')));
         const stale = await this.productRepo.createQueryBuilder('p')
           .where('p.itemStatus = 1 AND p.goodsId NOT IN (:...ids)', { ids: [...live] })
+          .andWhere("p.goodsId NOT LIKE 'L%'")
           .getMany();
         for (const p2 of stale) { p2.itemStatus = 0; p2.isShow = 0; await this.productRepo.save(p2); }
         if (stale.length) {
@@ -487,6 +498,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   /* ============ mtop 轻量连接层（易店同款：网页登录态+私有接口，真实编辑/删除） ============ */
 
   mtopStatus() { return this.pan.callXy('get', '/api/mtop/status', undefined, 20_000); }
+  mtopLoginCheck() { return this.pan.callXy('get', '/api/mtop/login_check', undefined, 20_000); }
   mtopLogin() { return this.pan.callXy('get', '/api/mtop/login', undefined, 90_000); }
   mtopCall(api: string, data: any, version = '1.0') {
     return this.pan.callXy('post', '/api/mtop/call', { api, data, version }, 30_000);
@@ -577,6 +589,7 @@ export class YdisksController {
   @Post('ydisks/delete_item')
   deleteItem(@Body() b: any) { return this.svc.deleteItem(String(b?.goods_id || '')); }
   @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
+  @Get('ydisks/mtop/login_check') mtopLoginCheck() { return this.svc.mtopLoginCheck(); }
   @Get('ydisks/mtop/login') mtopLogin() { return this.svc.mtopLogin(); }
   @Post('ydisks/mtop/call') mtopCall(@Body() b: any) { return this.svc.mtopCall(String(b?.api || ''), b?.data || {}, b?.version || '1.0'); }
   @Post('ydisks/delete_item_real') deleteItemReal(@Body() b: any) { return this.svc.deleteItemReal(String(b?.goods_id || '')); }

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>闲鱼网页会话登录</title>
+<style>
+  body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; background: #F5F6FB; margin: 0; padding: 30px 16px; }
+  .box { max-width: 420px; margin: 0 auto; background: #fff; border-radius: 16px; padding: 24px; text-align: center;
+         box-shadow: 0 4px 20px rgba(80,80,140,.08); border: 1px solid #ECEBF5; }
+  h2 { font-size: 18px; color: #3D3D5C; margin: 0 0 6px; }
+  .sub { font-size: 13px; color: #9A9EB8; margin-bottom: 16px; line-height: 1.6; }
+  #qr { width: 300px; height: 300px; margin: 0 auto; border: 1px solid #ECEBF5; border-radius: 12px; display: grid; place-items: center; background: #FBFBFE; }
+  #qr img { width: 280px; height: 280px; image-rendering: pixelated; }
+  .cd { margin-top: 12px; font-size: 13px; color: #6C5CE7; }
+  .cd b { font-size: 16px; }
+  .ok { display: none; margin-top: 20px; padding: 16px; background: #E8F8F0; border-radius: 12px; color: #0FA36B; font-size: 16px; font-weight: 600; }
+  .err { color: #F56C6C; font-size: 13px; margin-top: 8px; min-height: 18px; }
+  .tip { margin-top: 14px; font-size: 12px; color: #9A9EB8; line-height: 1.7; text-align: left; background: #FBFBFE; padding: 10px 14px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>闲鱼网页会话登录</h2>
+  <div class="sub">二维码每 12 秒自动刷新（永远有效）· 手机闲鱼 App 扫码 → 点「确认登录」</div>
+  <div id="qr"><div style="color:#9A9EB8;font-size:14px;">生成二维码中…</div></div>
+  <div class="cd">换新码 <b id="cd">12</b>s</div>
+  <div class="err" id="err"></div>
+  <div class="ok" id="ok">✓ 登录成功！网页会话已恢复，可以关闭此页</div>
+  <div class="tip">
+    <b>为什么用这个页面：</b> 闲鱼登录码每约 20 秒在服务器端轮换一次，静态图片传阅必然过期。本页自动跟着轮换，扫到的永远是活码。<br>
+    <b>操作：</b> 打开闲鱼 App「扫一扫」→ 对准上方二维码 → 手机上点「确认登录」→ 本页自动检测成功。
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script>
+(function () {
+  var token = localStorage.getItem('yd_token') || '';
+  var cdEl = document.getElementById('cd'), errEl = document.getElementById('err');
+  var qrEl = document.getElementById('qr'), okEl = document.getElementById('ok');
+  var timer = null, cdTimer = null, stopped = false;
+
+  function api(path) {
+    return fetch('/adminapi' + path, { headers: { 'Authori-zation': 'Bearer ' + token } })
+      .then(function (r) { return r.json(); })
+      .then(function (b) {
+        if (b && typeof b === 'object' && 'status' in b) {
+          if (b.status === 200) return b.data;
+          throw new Error(b.msg || '请求失败');
+        }
+        return b;
+      });
+  }
+
+  function render(code) {
+    try {
+      var qr = qrcode(0, 'M');
+      qr.addData(code);
+      qr.make();
+      qrEl.innerHTML = qr.createImgTag(8, 12);
+      qrEl.querySelector('img').style.width = '280px';
+      qrEl.querySelector('img').style.height = '280px';
+      errEl.textContent = '';
+    } catch (e) { errEl.textContent = '渲染失败: ' + e.message; }
+  }
+
+  function refresh() {
+    if (stopped) return;
+    if (document.visibilityState !== 'visible') return;  // 后台标签不刷新
+    api('/ydisks/mtop/login').then(function (d) {
+      if (stopped) return;
+      if (d && d.codeContent) { render(d.codeContent); }
+      else if (d && d.png_b64) {
+        qrEl.innerHTML = '<img src="data:image/png;base64,' + d.png_b64 + '">';
+      } else { errEl.textContent = d && d.error ? String(d.error) : '无码返回'; }
+    }).catch(function (e) { errEl.textContent = String(e.message || e).slice(0, 80); });
+    var n = 12; cdEl.textContent = n;
+    clearInterval(cdTimer);
+    cdTimer = setInterval(function () { n--; if (n <= 0) n = 12; cdEl.textContent = n; }, 1000);
+  }
+
+  function watch() {
+    if (stopped) return;
+    api('/ydisks/mtop/login_check').then(function (d) {
+      if (d && d.state === 'SUCCESS') {
+        stopped = true;
+        clearInterval(timer); clearInterval(cdTimer); clearInterval(watchTimer);
+        document.title = '✅ 登录成功';
+        okEl.style.display = 'block';
+        qrEl.innerHTML = '<div style="font-size:48px;">✅</div>';
+        cdEl.textContent = '—';
+      }
+    }).catch(function () {});
+  }
+
+  var watchTimer = setInterval(watch, 3000);
+  refresh();
+  timer = setInterval(refresh, 12000);
+})();
+</script>
+</body>
+</html>
