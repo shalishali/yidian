@@ -7,6 +7,7 @@ import { Repository } from 'typeorm';
 import { XyOrder, OrderLog, Product } from '../database/entities';
 import { EngineService, EngineModule } from './engine.module';
 import { LogService, LogModule } from './log.service';
+import { PanService, PanModule } from './pan.module';
 
 const STATUS_NAMES = ['待付款','待发货','待收货','交易完成','交易关闭','退款中','退款成功','买家取消','支付超时','交易成功'];
 
@@ -18,6 +19,7 @@ export class OrderService {
     @InjectRepository(Product) private productRepo: Repository<Product>,
     private engine: EngineService,
     private logs: LogService,
+    private pan: PanService,
   ) {}
 
   async list(q: any) {
@@ -93,8 +95,17 @@ export class OrderService {
   }
 
   async remind(body: any, adminId: number) {
-    await this.logs.add('订单执行', `催收货 ${body.order_id}`, 1, `买家 ${body.nick_id || ''}`, adminId);
-    return '已发送催收货提醒（模拟）';
+    // 审查修复(P1): 假实现(恒返回"已发送(模拟)") → 真实走 ydisks 催收；
+    // 引擎/xy 不在线时明确告知失败，不再谎报成功。
+    const orderId = String(body.order_id || '');
+    try {
+      const r: any = await this.pan.callXy('post', '/api/yd/remind_real', { order_id: orderId }, 20_000);
+      await this.logs.add('订单执行', `催收货 ${orderId}`, 1, `买家 ${body.nick_id || ''}；引擎返回：${String(r?.message || r?.msg || 'ok').slice(0, 60)}`, adminId);
+      return r?.message || r?.msg || '催收货提醒已发送';
+    } catch (e: any) {
+      await this.logs.add('订单执行', `催收货 ${orderId}`, 0, `发送失败：${String(e?.message || e).slice(0, 80)}`, adminId);
+      throw new HttpException('催收货发送失败：' + String(e?.message || e).slice(0, 100), HttpStatus.BAD_REQUEST);
+    }
   }
 
   async refundHandle(body: any, adminId: number) {
@@ -164,7 +175,7 @@ export class OrderController {
 @Module({
   imports: [
     TypeOrmModule.forFeature([XyOrder, OrderLog, Product]),
-    EngineModule, LogModule,
+    EngineModule, LogModule, PanModule,
   ],
   controllers: [OrderController],
   providers: [OrderService],

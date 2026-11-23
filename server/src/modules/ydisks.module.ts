@@ -397,6 +397,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     const out: any[] = [];
     for (const gid of goodsIds) {
       let removed = 0;
+      let removeFail = 0;
       try {
         const rules: any = await this.pan.callXy('get', '/api/yd/automation-rules');
         const list = rules?.rules || rules?.data || (Array.isArray(rules) ? rules : []);
@@ -405,11 +406,21 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
             try {
               await this.pan.callXy('delete', `/api/yd/automation-rules/${r.id ?? r.rule_id}`);
               removed++;
-            } catch { /* ignore */ }
+            } catch (e: any) {
+              removeFail++;
+              await this.logs.add('流水线', `接管商品 ${gid}：Ydisks 规则 ${r.id ?? r.rule_id} 删除失败——${String(e?.message || e).slice(0, 80)}`, 0);
+            }
           }
         }
       } catch (e: any) {
         out.push({ goods_id: gid, ok: false, reason: '规则查询失败：' + String(e?.message || e).slice(0, 80) });
+        continue;
+      }
+      // 审查修复(P0-4): 规则删除失败时绝不切换执行器——规则没删掉=Ydisks 仍在自动发货，
+      // 若此时置 executor='yidian' 则双引擎同时发货。只有确认全部规则已删才接管。
+      if (removeFail > 0) {
+        out.push({ goods_id: gid, ok: false, reason: `${removeFail} 条 Ydisks 规则删除失败，已保持原执行器（防止双引擎双发），请到 xy 控制台检查规则` });
+        await this.logs.add('流水线', `接管商品 ${gid} 失败：规则删除未全部成功（${removed}/${removed + removeFail}），执行器未切换`, 0);
         continue;
       }
       let cfg = await this.cfgRepo.findOne({ where: { goodsId: gid } });

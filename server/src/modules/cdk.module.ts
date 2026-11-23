@@ -209,6 +209,22 @@ export class CdkService {
     }
     return result;
   }
+
+  /**
+   * 审查修复(P0-1 配套): 退卡——发货消息发送失败时，把该订单已取的卡退回库存。
+   * 条件 UPDATE（仅 usedOrderId 匹配且 status=1 才回置 0），并发安全；
+   * 返回退还张数。网盘通道无卡可退，调用方自行判断。
+   */
+  async returnCards(orderId: string): Promise<number> {
+    const upd = await this.cardRepo.createQueryBuilder()
+      .update(CdkCard)
+      .set({ status: 0, usedOrderId: '', usedAt: '' })
+      .where('usedOrderId = :oid AND status = 1', { oid: orderId })
+      .execute();
+    const n = upd.affected || 0;
+    if (n) await this.logs.add('系统', `退卡 ${n} 张回库存（订单 ${orderId.slice(-6)} 发货失败回滚）`, 1);
+    return n;
+  }
 }
 
 @Controller()

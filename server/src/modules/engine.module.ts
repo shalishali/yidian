@@ -65,10 +65,28 @@ export class EngineService {
 
   /** 渲染发货声明占位符 */
   renderDeclaration(tpl: string, order: XyOrder) {
-    return (tpl || '')
+    let out = (tpl || '')
       .replace(/\{订单编号\}/g, order.orderId)
-      .replace(/\{用户名称\}/g, order.buyerNick || '买家')
-      .replace(/\{发货声明链接\}/g, `https://declaration.local/${order.orderId}.html`);
+      .replace(/\{用户名称\}/g, order.buyerNick || '买家');
+    // 审查修复(P1): 假域名 declaration.local 会以死链形式发给真实买家——
+    // 声明页基址读 basic_config.declaration_base；未配置时剔除含占位符的整行（不发货链）
+    const base = this.declBaseLoaded ? this.declBase : '';
+    if (base) {
+      out = out.replace(/\{发货声明链接\}/g, `${base}/d/${order.orderId}.html`);
+    } else {
+      out = out.split('\n').filter((l) => !l.includes('{发货声明链接}')).join('\n');
+    }
+    return out;
+  }
+
+  /** 声明页基址（懒加载缓存一次；basic_config.declaration_base 配置） */
+  private declBase = '';
+  private declBaseLoaded = false;
+  private async getDeclBase(): Promise<string> {
+    if (this.declBaseLoaded) return this.declBase;
+    this.declBase = String(await this.basic('declaration_base', '') || '').replace(/\/$/, '');
+    this.declBaseLoaded = true;
+    return this.declBase;
   }
 
   /** 消息文本组装：卡密卡片包装 + 追加内容 + 发货声明 */
@@ -219,7 +237,7 @@ export class EngineService {
     /* ---- 组装消息 ---- */
     const decl = await this.basic('shipping_declaration', { template: '' });
     let message = this.composeMessage(cfg, content, order);
-    if (decl?.template) message += '\n' + this.renderDeclaration(decl.template, order);
+    if (decl?.template) { await this.getDeclBase(); message += '\n' + this.renderDeclaration(decl.template, order); }
     const evidence = cfg.shippingEvidence || { open: 0, txt: '', images: [] };
     if (evidence.open) {
       message += '\n' + (evidence.txt || '');
@@ -286,7 +304,7 @@ export class EngineService {
    *  1) SIM 守卫——orderId 非纯数字≥12位（模拟单）一律拒绝真实发送
    *  2) live 开关——basic_config.mode_b_live=0 时走完整决策但只落 [演练] 日志，不外发
    */
-  async shipReal(orderId: string, opts: { force?: boolean } = {}): Promise<{ ok: boolean; reason?: string; message?: string; drill?: boolean }> {
+  async shipReal(orderId: string, opts: { force?: boolean } = {}): Promise<{ ok: boolean; reason?: string; message?: string; drill?: boolean; confirmed?: boolean }> {
     const order = await this.orderRepo.findOne({ where: { orderId } });
     if (!order) throw new HttpException('订单不存在', HttpStatus.BAD_REQUEST);
 
@@ -347,7 +365,7 @@ export class EngineService {
         : `（演练预览：正式发货时此处取出 ${previewNum} 张卡密，内容略）`;
       const decl0 = await this.basic('shipping_declaration', { template: '' });
       let preview = this.composeMessage(cfg, content, order);
-      if (decl0?.template) preview += '\n' + this.renderDeclaration(decl0.template, order);
+      if (decl0?.template) { await this.getDeclBase(); preview += '\n' + this.renderDeclaration(decl0.template, order); }
       const ev0 = cfg.shippingEvidence || { open: 0, txt: '' };
       if (Number(ev0.open)) preview += '\n' + (ev0.txt || '');
       await this.orderLog(orderId, 'Mode B 发货 [演练]', true,
@@ -401,14 +419,31 @@ export class EngineService {
     // ---- 组装消息 ----
     const decl = await this.basic('shipping_declaration', { template: '' });
     let message = this.composeMessage(cfg, content, order);
-    if (decl?.template) message += '\n' + this.renderDeclaration(decl.template, order);
+    if (decl?.template) { await this.getDeclBase(); message += '\n' + this.renderDeclaration(decl.template, order); }
     const evidence = cfg.shippingEvidence || { open: 0, txt: '' };
     if (Number(evidence.open)) message += '\n' + (evidence.txt || '');
 
     // ---- 真实执行：查会话 → 发消息 → 确认发货 ----
+    // 审查修复(P0-1/P0-3): 双发链根除——
+    //  消息发送失败: 回滚锁单 + 退卡(cdk) + 不扣库存, 订单回待发货可安全重试
+    //  消息发送成功但确认失败: 保持状态2(货已发出!), 标记 confirm_pending 并推通知,
+    //    绝不回滚状态(曾致"已发货被打回待发货→人工再发=双发"), 人工只需补"确认"动作
     const sent = await this.sendRealMessage(order, message);
 
-    // manual-ship status_only 确认发货（无论消息是否成功都确认，消息失败已告警）
+    if (!sent.ok) {
+      await this.rollbackClaim(orderId, prevStatus, prevSendTime, claimIso);
+      if (cards.length) {
+        const returned = await this.cdk.returnCards(orderId);
+        await this.orderLog(orderId, 'Mode B 发货失败', false,
+          `消息发送失败（${sent.reason}）；已回滚订单状态并退还 ${returned} 张卡密，未扣库存，可安全重试`);
+      } else {
+        await this.orderLog(orderId, 'Mode B 发货失败', false, `消息发送失败（${sent.reason}）；已回滚订单状态，未扣库存`);
+      }
+      await this.logs.add('自动发货', `真实订单 ${orderId} 消息发送失败（已回滚+退卡）`, 0);
+      return { ok: false, reason: sent.reason, message };
+    }
+
+    // 消息已发出 → 确认发货（status_only）
     let confirmed = false;
     try {
       await this.panRef.callXy('post', '/api/yd/orders/manual-ship', {
@@ -416,30 +451,22 @@ export class EngineService {
       });
       confirmed = true;
     } catch (e: any) {
-      await this.orderLog(orderId, '确认发货失败', false, String(e?.message || e).slice(0, 150));
+      await this.orderLog(orderId, '确认发货失败', false,
+        `消息已送达但平台确认失败：${String(e?.message || e).slice(0, 120)}——货已发出，请到闲鱼 App 补点确认发货，切勿重新发货`);
     }
 
-    // 写订单快照与状态；确认发货失败则按指纹回滚状态，订单保持可操作（快照仍留发送记录）
-    if (!confirmed) {
-      await this.rollbackClaim(orderId, prevStatus, prevSendTime, claimIso);
-    }
     order.deliveryContent = {
       channel: cfg.diskType > 0 ? 'wp' : 'cdk',
       channel_name: cfg.diskType > 0 ? DISK_NAME(cfg.diskType) : (cfg.xmCdkname || '卡卷'),
       message, cards: cards.map((c) => ({ no: c.cardNo })),
       sent_at: new Date().toISOString(), manual: false, mode: 'mode-b-real',
-      real_sent: sent.ok, confirm: confirmed,
+      real_sent: true, confirm: confirmed, confirm_pending: !confirmed,
     };
-    if (confirmed) {
-      order.orderStatus = 2;
-      order.sendTime = new Date().toISOString();
-    } else {
-      order.orderStatus = prevStatus;
-      order.sendTime = prevSendTime;
-    }
+    order.orderStatus = 2;
+    order.sendTime = new Date().toISOString();
     await this.orderRepo.save(order);
 
-    // 库存扣减 + 售罄下架（本地档案）
+    // 库存扣减 + 售罄下架（审查修复 P0-3: 仅消息成功才扣）
     const product = await this.productRepo.findOne({ where: { goodsId: order.goodsId } });
     if (product) {
       product.quan = Math.max(0, product.quan - order.totalNum);
@@ -449,11 +476,13 @@ export class EngineService {
       await this.productRepo.save(product);
     }
 
-    await this.orderLog(orderId, 'Mode B 真实发货', sent.ok,
-      sent.ok ? `消息已发送给买家${confirmed ? '，订单已确认发货' : ''}：\n${message.slice(0, 200)}`
-              : `消息发送失败（${sent.reason}）${confirmed ? '，订单已确认发货，请人工补发' : '，且确认发货失败'}`);
-    await this.logs.add('自动发货', `真实订单 ${orderId} Mode B 发货${sent.ok ? '成功' : '消息失败'}`, sent.ok ? 1 : 0);
-    return { ok: sent.ok, message, reason: sent.ok ? undefined : sent.reason };
+    await this.orderLog(orderId, 'Mode B 真实发货', true,
+      `消息已发送给买家${confirmed ? '，订单已确认发货' : '；⚠️平台确认失败需人工到闲鱼App补确认（勿重发）'}：\n${message.slice(0, 200)}`);
+    await this.logs.add('自动发货', `真实订单 ${orderId} Mode B 发货成功${confirmed ? '' : '（确认待补）'}`, 1);
+    if (!confirmed) {
+      await this.logs.add('自动发货', `真实订单 ${orderId} ⚠️消息已发出但平台确认失败，请到闲鱼App补点确认（勿重新发货）`, 0);
+    }
+    return { ok: true, message, confirmed };
   }
 
   /** 真实发消息：查 chat 会话 → POST chat/messages（sendRealMessagePublic 供催收货等复用） */
@@ -467,9 +496,10 @@ export class EngineService {
       const s: any = await this.panRef.callXy('get',
         `/api/yd/chat/sessions?account_id=${encodeURIComponent(order.shopNick)}`);
       const sessions = s?.sessions || s?.data || (Array.isArray(s) ? s : []);
+      // 审查修复(P0-2): 删除 item_id 兜底匹配——按商品匹配可能命中"另一买家咨询同商品"的会话，
+      // 卡密/网盘链接会发错人。只允许买家ID精确匹配；找不到=失败走回滚+退卡路径。
       const hit = (sessions as any[]).find((x) =>
-        String(x.peer_user_id || x.buyer_user_id || x.peer_userId || x.user_id || '') === order.buyerUid)
-        || (sessions as any[]).find((x) => String(x.item_id || '') === order.goodsId);
+        String(x.peer_user_id || x.buyer_user_id || x.peer_userId || x.user_id || '') === order.buyerUid);
       const chatId = hit?.chat_id || hit?.sessionId || hit?.session_id;
       if (!chatId) {
         await this.orderLog(order.orderId, '会话定位失败', false,
