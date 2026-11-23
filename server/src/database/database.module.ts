@@ -14,7 +14,9 @@ import { DATA_DIR } from '../common/paths';
         return `${DATA_DIR}/yidian.db`;
       })(),
       entities: ALL_ENTITIES,
-      synchronize: true, // 开发期自动同步表结构
+      // 生产关闭自动改表(实体误改会直接打到真实库, SQLite 重建表有丢数据风险);
+      // 结构变更走显式 SQL, 或临时 DB_SYNC=1 重启一次应用
+      synchronize: process.env.DB_SYNC === '1',
     }),
   ],
   exports: [TypeOrmModule],

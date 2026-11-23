@@ -7,6 +7,7 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as crypto from 'crypto';
 import { FileCategory, FileItem } from '../database/entities';
 import { UPLOAD_DIR } from '../common/paths';
 
@@ -75,7 +76,8 @@ export class FileService {
       throw new HttpException('文件超过 10MB 上限', HttpStatus.BAD_REQUEST);
     }
     if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    const name = Date.now() + '_' + Math.random().toString(36).slice(2, 8) + ext;
+    // crypto 随机文件名: 旧命名(时间戳+6位弱随机)可被猜测遍历; 16位hex不可枚举
+    const name = Date.now() + '_' + crypto.randomBytes(8).toString('hex') + ext;
     fs.writeFileSync(path.join(UPLOAD_DIR, name), file.buffer);
     const type = /^\.mp4|\.mov|\.webm$/.test(ext) ? 'video' : 'image';
     const row = await this.fileRepo.save(this.fileRepo.create({
@@ -112,7 +114,8 @@ export class FileController {
   list(@Query() q: any) { return this.svc.list(q); }
 
   @Post('file/upload')
-  @UseInterceptors(FileInterceptor('file'))
+  // multer limits: 请求体先整块进内存才轮到服务层校验——必须在拦截器层就限住(防超大请求打爆堆)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 } }))
   upload(@UploadedFile() file: any, @Body('pid') pid: string) { return this.svc.upload(file, Number(pid || 0)); }
 
   @Post('file/file/delete/:id')

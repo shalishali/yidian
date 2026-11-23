@@ -245,6 +245,7 @@ export class CdkType {
 /* ============ 卡密 ============ */
 @Entity('cdk_card')
 @Index(['typeId', 'status'])
+@Index(['cardNo'], { unique: true })   // DB层兜底: 并发导入也写不进重复卡号(重复卡会发给两个买家)
 export class CdkCard {
   @PrimaryGeneratedColumn({ type: 'integer' })
   id: number;

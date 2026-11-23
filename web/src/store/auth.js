@@ -40,7 +40,7 @@ export const useAuthStore = defineStore('auth', {
       }
     },
     async logout() {
-      try { await http.get('/setting/admin/logout'); } catch { /* ignore */ }
+      try { await http.post('/setting/admin/logout'); } catch { /* ignore */ }
       this.token = '';
       this.menus = [];
       this.userInfo = null;

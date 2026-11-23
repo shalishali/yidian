@@ -578,12 +578,21 @@ export class EngineService {
       }
       content = take.cards.map((c: any) => (c.cardPwd ? `${c.cardNo}----${c.cardPwd}` : c.cardNo)).join('\n');
     }
+    // 真实订单：先真发送，发送成功才落"已送"标记——避免烧卡(卡密已扣但买家永远收不到)
+    if (order.isReal) {
+      const sent = await this.sendRealMessagePublic(order, `感谢好评～送您一份小礼物：\n${content}`);
+      if (!sent.ok) {
+        // 发送失败退卡，送礼标记不落 → 下次事件可重试
+        if (rateCfg.giftType === 1) await this.cdk.returnCards(orderId + ':gift');
+        await this.orderLog(orderId, '好评送礼', false, `发送失败已退卡：${String(sent.reason || '').slice(0, 80)}`);
+        return { ok: false, reason: '送礼消息发送失败：' + String(sent.reason || '').slice(0, 80) };
+      }
+    }
     await this.orderLog(orderId, '好评送礼', true, `追加发送：${content.slice(0, 100)}`);
     await this.logs.add('自动发货', `订单 ${orderId} 好评送礼`, 1, rateCfg.giftType === 2 ? '网盘' : '卡卷');
-    if (order.deliveryContent) {
-      order.deliveryContent.gift = { content, sent_at: new Date().toISOString() };
-      await this.orderRepo.save(order);
-    }
+    if (!order.deliveryContent) order.deliveryContent = {} as any;   // 无发货内容也留送礼快照
+    order.deliveryContent.gift = { content, sent_at: new Date().toISOString() };
+    await this.orderRepo.save(order);
     return { ok: true, content };
   }
 

@@ -223,26 +223,59 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     if (stale.length) this.stats.tasks.pending_close.last_at = new Date().toISOString();
   }
 
-  /* 5. Token 保活：过期标离线+告警；在线店铺滚动续期 30 分钟 */
+  /* 5. Token 保活：真实探测引擎会话存活（替代旧版"假续期"——原先每轮无条件把 expiredAt
+   * 推前 30 分钟，过期检测永不成立，Cookie 真过期也不会有任何告警）。
+   * 判定链：引擎 /health 直连判进程存活 → pan→xy→引擎在售列表判闲鱼会话存活；
+   * 会话连续 3 轮失败才判离线（防网络抖动误报）；引擎进程挂了只发基础设施告警不翻店铺。 */
+  private sessionFails = 0;
+
   private async tokenKeepalive() {
     const now = Date.now();
+    let engineAlive = false;
+    try {
+      const r = await fetch(process.env.ENGINE_BASE || 'http://127.0.0.1:59188/health', {
+        signal: AbortSignal.timeout(5000),
+      });
+      engineAlive = r.ok;
+    } catch { engineAlive = false; }
+    let sessionAlive: boolean | null = null;   // null = 探测通道故障，无法判定
+    if (engineAlive) {
+      try {
+        const d: any = await this.panRef.callXy('get', '/api/yd/items', undefined, 10_000);
+        sessionAlive = Array.isArray(d?.data) || Array.isArray(d);
+      } catch { sessionAlive = false; }
+    }
+    if (sessionAlive === false) {
+      this.sessionFails += 1;
+    } else {
+      this.sessionFails = 0;
+    }
     const shops = await this.shopRepo.find();
     let renewed = 0;
     for (const s of shops) {
-      if (s.online === 1) {
-        const exp = s.expiredAt ? new Date(s.expiredAt).getTime() : 0;
-        if (exp && exp < now) {
-          s.online = 0; // 错过续期窗口 → 离线
-          await this.shopRepo.save(s);
-          await this.logs.add('系统', `⚠ 店铺「${s.name}」Cookie 过期已离线`, 0, '请到店铺管理点「重连」');
-          this.push.send('🔴 店铺离线', `「${s.name}」Cookie 过期，自动发货已停摆，请到后台重连`).catch(() => {});
-          continue;
-        }
+      if (s.online !== 1) continue;
+      if (!engineAlive) {
+        // 引擎进程不可达：发一次告警(防刷屏: online 不动, 每轮只推一次)
+        this.push.send('⚠ 引擎进程不可达', `店铺「${s.name}」心跳异常：Ydisks 引擎 /health 无响应，请检查引擎`).catch(() => {});
+        continue;
+      }
+      if (sessionAlive === false && this.sessionFails >= 3) {
+        s.online = 0;
+        await this.shopRepo.save(s);
+        await this.logs.add('系统', `⚠ 店铺「${s.name}」会话失效已离线`, 0, `连续 ${this.sessionFails} 轮在售列表拉取失败，请重新登录`);
+        this.push.send('🔴 店铺离线', `「${s.name}」闲鱼会话失效（连续${this.sessionFails}轮探测失败），自动发货已停摆，请重新扫码登录`).catch(() => {});
+        continue;
+      }
+      if (sessionAlive !== false) {
+        // 探测通过(或通道故障保持现状): 续期是真实的——刚验证过会话活着
         s.lastHeartAt = new Date().toISOString();
-        s.expiredAt = new Date(now + 30 * 60_000).toISOString(); // 模拟续期
+        s.expiredAt = new Date(now + 30 * 60_000).toISOString();
         await this.shopRepo.save(s);
         renewed++;
       }
+    }
+    if (this.sessionFails === 1 || this.sessionFails === 2) {
+      await this.logs.add('系统', `会话探测失败 ${this.sessionFails}/3`, 0, '连续 3 轮失败将判离线并告警');
     }
     if (renewed) {
       this.stats.tasks.token_keepalive.count = renewed;

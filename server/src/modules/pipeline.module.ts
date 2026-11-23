@@ -16,7 +16,9 @@ import { Public } from '../common/index';
  *   product.goods_id = 闲鱼 item_id；delivery_config: diskType=1(网盘)、wp_txt=发货文案快照、
  *   pan_fid/share_url 元数据、executor='ydisks'（Mode A：Ydisks 规则发货，yidian 引擎不介入）
  */
-const DEFAULT_SECRET = process.env.PIPELINE_WEBHOOK_SECRET || '5fd803331c3c23dddc1c72d70a26c8fb';
+// 旧版代码里硬编码过默认密钥 '5fd8...'（与已公开的 JWT 默认密钥同类问题）：
+// 现在 secret 只有两个合法来源——环境变量，或首启随机生成落 DB；代码不再带任何默认值。
+const ENV_SECRET = process.env.PIPELINE_WEBHOOK_SECRET || '';
 
 @Injectable()
 export class PipelineService implements OnModuleInit {
@@ -32,9 +34,18 @@ export class PipelineService implements OnModuleInit {
 
   async onModuleInit() {
     // webhook secret 落 KV（与 xy shelf/config.json 的 webhook.secret 保持一致）
-    const row = await this.basicRepo.findOne({ where: { key: 'pipeline_webhook_secret' } });
+    let row = await this.basicRepo.findOne({ where: { key: 'pipeline_webhook_secret' } });
     if (!row) {
-      await this.basicRepo.save(this.basicRepo.create({ key: 'pipeline_webhook_secret', value: JSON.stringify(DEFAULT_SECRET) }));
+      const s = ENV_SECRET || crypto.randomBytes(32).toString('hex');
+      row = await this.basicRepo.save(this.basicRepo.create({ key: 'pipeline_webhook_secret', value: JSON.stringify(s) }));
+      // 随机生成时必须在日志里留痕提醒: xy 侧 config.json 要同步这个新密钥
+      if (!ENV_SECRET) {
+        await this.logs.add('流水线', 'webhook 密钥首启随机生成', 1, '部署后需同步到 xy config.json 的 webhook.secret');
+      }
+    } else if (ENV_SECRET) {
+      // 环境变量显式指定时以环境变量为准(轮换入口)
+      row.value = JSON.stringify(ENV_SECRET);
+      await this.basicRepo.save(row);
     }
     // 启动时展示最近回写（从操作日志捞最近 20 条 pipeline 记录）
     const rows = await this.opRepo.find({
@@ -47,7 +58,7 @@ export class PipelineService implements OnModuleInit {
 
   private async secret(): Promise<string> {
     const row = await this.basicRepo.findOne({ where: { key: 'pipeline_webhook_secret' } });
-    if (!row) return DEFAULT_SECRET;
+    if (!row) return ENV_SECRET;   // 无行无环境变量 → 空密钥, 校验必失败(fail-closed)
     try {
       const v = JSON.parse(row.value);
       return String(v);

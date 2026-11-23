@@ -145,12 +145,12 @@ export class AuthService {
     const payload = {
       id: user.id, type: 'admin', tv: user.tokenVersion,
       iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 30 * 86400,
+      exp: Math.floor(Date.now() / 1000) + 7 * 86400,
     };
     const token = jwt.sign(payload, JWT_SECRET);
     return {
       token,
-      expires_time: 30 * 86400,
+      expires_time: 7 * 86400,
       menus: buildMenuTree(),
       userInfo: { id: user.id, account: user.account, nick: user.nick, avatar: user.avatar },
     };
@@ -198,7 +198,7 @@ export class AuthController {
     return this.auth.login(body);
   }
 
-  @Get('setting/admin/logout')
+  @Post('setting/admin/logout')
   async logout(@Req() req: any) {
     // S3 修复：递增 tokenVersion，使该账号所有已签发 JWT 立即失效
     await this.auth.logout(req.adminId);
