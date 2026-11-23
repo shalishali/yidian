@@ -7,6 +7,7 @@ import { Repository, Like } from 'typeorm';
 import { RateConfig, RateRecord, OrderLog } from '../database/entities';
 import { LogService, LogModule } from './log.service';
 import { CdkModule } from './cdk.module';
+import { PanService, PanModule } from './pan.module';
 
 const DEFAULT_CFG: any = {
   id: 1, autoRate: 0, autoRateTrigger: 0, autoRateAnonymous: 0,
@@ -22,6 +23,7 @@ export class RateService {
     @InjectRepository(RateRecord) private recordRepo: Repository<RateRecord>,
     @InjectRepository(OrderLog) private orderLogRepo: Repository<OrderLog>,
     private logs: LogService,
+    private pan: PanService,
   ) {}
 
   out(c: RateConfig) {
@@ -101,6 +103,63 @@ export class RateService {
       count,
     };
   }
+
+  /* ============ 真实评价数据（2026-11-23 审查后新增）============
+   * 引擎(Ydisks)的 auto_rate 任务是唯一真实发评价的通道——本平台评价管理此前
+   * 只展示本地 rate_record（假数据）。此组端点直读引擎 SQLite（只读）呈现
+   * 买家真实评价状态，并可手动触发引擎回评扫描。 */
+  private engineDb(): string {
+    return process.env.ENGINE_DB || '/var/lib/ydisks-xianyu-helper/data/xianyu_data.db';
+  }
+
+  /** 买家已评清单（引擎 orders.buyer_reviewed_at）+ 本地已回评标记 + 引擎配置 */
+  async rateReal() {
+    let db: any;
+    try {
+      const Database = require('better-sqlite3');
+      db = new Database(this.engineDb(), { readonly: true });
+    } catch (e: any) {
+      throw new HttpException('引擎数据库不可读（' + String(e?.message || e).slice(0, 60) + '）', HttpStatus.BAD_REQUEST);
+    }
+    try {
+      const rows: any[] = db.prepare(
+        `SELECT o.order_id, o.item_id, o.buyer_id, o.amount, o.order_status, o.buyer_reviewed_at,
+                COALESCE(i.item_title, '') as item_title
+         FROM orders o LEFT JOIN item_info i ON i.item_id = o.item_id
+         WHERE o.buyer_reviewed_at IS NOT NULL AND o.buyer_reviewed_at > 0
+         ORDER BY o.buyer_reviewed_at DESC LIMIT 200`).all();
+      const rated = new Set((await this.recordRepo.find({ select: ['orderId'] })).map((r) => r.orderId));
+      const list = rows.map((r: any) => ({
+        order_id: r.order_id, goods_id: String(r.item_id || ''),
+        title: String(r.item_title || '').slice(0, 40),
+        buyer: String(r.buyer_id || ''), amount: Number(r.amount || 0),
+        order_status: r.order_status,
+        buyer_rated_at: r.buyer_reviewed_at ? new Date(String(r.buyer_reviewed_at)).toISOString() : null,
+        seller_rated: rated.has(r.order_id),
+      }));
+      const stats: any = db.prepare(
+        `SELECT SUM(CASE WHEN buyer_reviewed_at > 0 THEN 1 ELSE 0 END) as buyer_rated,
+                SUM(CASE WHEN (buyer_reviewed_at IS NULL OR buyer_reviewed_at = 0) AND order_status = 'completed' THEN 1 ELSE 0 END) as buyer_unrated,
+                COUNT(*) as total FROM orders`).get();
+      const cfg: any = db.prepare('SELECT auto_rate_enabled, rate_content FROM account_task_settings LIMIT 1').get();
+      return { list, stats, engine: { auto_rate_enabled: !!cfg?.auto_rate_enabled, rate_content: cfg?.rate_content || '' } };
+    } finally { db.close(); }
+  }
+
+  /** 触发引擎 auto_rate 扫描（立即回评买家已评订单） */
+  async rateScan() {
+    try {
+      const d: any = await this.pan.callXy('get', '/api/yd/items', undefined, 30_000);
+      const arr = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : []);
+      const cid = arr[0]?.cookie_id || '';
+      if (!cid) throw new Error('无法确定引擎账号（items 为空）');
+      await this.pan.callXy('post', `/api/yd/account-tasks/${cid}/run`, { task_type: 'auto_rate' }, 30_000);
+      await this.logs.add('评价管理', '已触发引擎回评扫描', 1);
+      return { ok: true, msg: '引擎回评扫描已触发（异步执行，几秒后刷新查看）' };
+    } catch (e: any) {
+      throw new HttpException('触发失败：' + String(e?.message || e).slice(0, 100), HttpStatus.BAD_REQUEST);
+    }
+  }
 }
 
 @Controller()
@@ -118,10 +177,16 @@ export class RateController {
 
   @Get('home/rate_cdk_list')
   gifts(@Query() q: any) { return this.svc.giftList(q); }
+
+  @Get('home/rate_real')
+  rateReal() { return this.svc.rateReal(); }
+
+  @Post('home/rate_scan')
+  rateScan() { return this.svc.rateScan(); }
 }
 
 @Module({
-  imports: [TypeOrmModule.forFeature([RateConfig, RateRecord, OrderLog]), LogModule],
+  imports: [TypeOrmModule.forFeature([RateConfig, RateRecord, OrderLog]), LogModule, PanModule],
   controllers: [RateController],
   providers: [RateService],
   exports: [RateService],
