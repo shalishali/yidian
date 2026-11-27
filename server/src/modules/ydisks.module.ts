@@ -5,6 +5,7 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { XyOrder, Product, DeliveryConfig, BasicConfig } from '../database/entities';
 import { PanService, PanModule } from './pan.module';
+import { Public } from '../common/index';
 import { EngineService, EngineModule } from './engine.module';
 import { PushService, PushModule } from './push.module';
 import { LogService, LogModule } from './log.service';
@@ -662,7 +663,10 @@ export class YdisksController {
   @Post('ydisks/delete_item')
   deleteItem(@Body() b: any) { return this.svc.deleteItem(String(b?.goods_id || '')); }
   @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
+  // 扫码页专用: 免鉴权(登录页本身无token; 只暴露取码/查状态, 无数据风险)
+  @Public()
   @Get('ydisks/mtop/login_check') mtopLoginCheck() { return this.svc.mtopLoginCheck(); }
+  @Public()
   @Get('ydisks/mtop/login') mtopLogin() { return this.svc.mtopLogin(); }
   @Post('ydisks/mtop/call') mtopCall(@Body() b: any) { return this.svc.mtopCall(String(b?.api || ''), b?.data || {}, b?.version || '1.0'); }
   @Post('ydisks/delete_item_real') deleteItemReal(@Body() b: any) { return this.svc.deleteItemReal(String(b?.goods_id || '')); }
