@@ -79,13 +79,22 @@
                   <el-button size="small" type="primary" :loading="gateBusy" @click="gateAll">🛡 全部 AI 风控检测</el-button>
                   <el-button size="small" @click="applyPriceAll">统一价格</el-button>
                   <el-checkbox v-model="force" style="margin-left:4px;">强制发布</el-checkbox>
-                  <el-tooltip content="批量上架时每个商品之间的随机等待秒数，防闲鱼风控检测。冷却期间会后台预上传下一个文件，不浪费时间。" placement="top">
+                  <el-tooltip content="批量上架时每个商品之间的随机等待，防闲鱼风控。默认 25~40 分钟：批量上品过快易触发人工审核/隐性限流。冷却期间会后台预上传下一个文件，不浪费时间。" placement="top">
                     <span style="font-size:12px;color:var(--yd-ink-2);margin-left:8px;cursor:help;">
-                      间隔 <el-input-number v-model="intervalCfg.min" :min="5" :max="120" size="small" style="width:75px;" /> ~
-                      <el-input-number v-model="intervalCfg.max" :min="5" :max="180" size="small" style="width:75px;" /> 秒
+                      间隔 <el-input-number v-model="intervalCfg.minMin" :min="1" :max="240" size="small" style="width:75px;" /> ~
+                      <el-input-number v-model="intervalCfg.maxMin" :min="1" :max="240" size="small" style="width:75px;" /> 分
                       <el-button link size="small" @click="saveInterval">保存</el-button>
                     </span>
                   </el-tooltip>
+                  <el-tooltip content="发布窗口与每日新发上限（ROADMAP P0.1：窗口外/超日限停发，夜间不上新最稳）。窗口/上限由 xy 批量循环强制执行，保存后写入 xy 配置。" placement="top">
+                    <span style="font-size:12px;color:var(--yd-ink-2);margin-left:8px;cursor:help;">
+                      窗口 <el-input-number v-model="intervalCfg.window_start" :min="0" :max="23" size="small" style="width:58px;" /> ~
+                      <el-input-number v-model="intervalCfg.window_end" :min="1" :max="24" size="small" style="width:58px;" /> 时
+                      日限 <el-input-number v-model="intervalCfg.daily_cap" :min="0" :max="500" size="small" style="width:64px;" />（0=不限）
+                      <el-button link size="small" @click="saveInterval">保存</el-button>
+                    </span>
+                  </el-tooltip>
+                  <el-button size="small" plain @click="openWords">🚫 违禁词库</el-button>
                   <div style="flex:1;"></div>
                   <el-button type="danger" size="small" plain @click="list = []">清空</el-button>
                   <el-button type="primary" :loading="submitting" :disabled="!list.length" @click="submit">
@@ -189,6 +198,18 @@
         </el-row>
       </el-tab-pane>
     </el-tabs>
+
+    <!-- 违禁词库（ROADMAP P0.2：提交上架前服务端硬阻断命中词） -->
+    <el-dialog v-model="wordsDlg" title="🚫 违禁词库（上架硬阻断）" width="520px">
+      <div style="color:#9A9EB8;font-size:12px;margin-bottom:8px;">
+        每行一个词。提交上架时，标题/描述命中任意词会被直接阻断（不可强制发布绕过）。词库来自运营调研：极限词/引流词/平台敏感词。误伤的词删掉即可。
+      </div>
+      <el-input v-model="wordsText" type="textarea" :rows="14" placeholder="每行一个违禁词" spellcheck="false" />
+      <template #footer>
+        <el-button @click="wordsDlg = false">取消</el-button>
+        <el-button type="primary" :loading="wordsBusy" @click="saveWords">保存词库</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -291,15 +312,47 @@ const crumbs = ref([]);
 const browsing = ref(false);
 const list = ref([]);
 const force = ref(false);
-const intervalCfg = reactive({ min: 30, max: 40 });
+const intervalCfg = reactive({ minMin: 25, maxMin: 40, window_start: 9, window_end: 23, daily_cap: 30 });
 async function loadInterval() {
-  try { const d = await http.get('/publish/interval'); Object.assign(intervalCfg, d); } catch {}
+  try {
+    const d = await http.get('/publish/interval');
+    // 服务端单位=秒，界面按分钟展示
+    intervalCfg.minMin = Math.max(1, Math.round((Number(d.min) || 1500) / 60));
+    intervalCfg.maxMin = Math.max(intervalCfg.minMin, Math.round((Number(d.max) || 2400) / 60));
+    intervalCfg.window_start = Number(d.window_start ?? 9);
+    intervalCfg.window_end = Number(d.window_end ?? 23);
+    intervalCfg.daily_cap = Number(d.daily_cap ?? 30);
+  } catch {}
 }
 async function saveInterval() {
   try {
-    await http.post('/publish/interval', intervalCfg);
-    ElMessage.success('风控间隔已保存');
+    await http.post('/publish/interval', {
+      min: intervalCfg.minMin * 60, max: Math.max(intervalCfg.minMin, intervalCfg.maxMin) * 60,
+      window_start: intervalCfg.window_start, window_end: intervalCfg.window_end,
+      daily_cap: intervalCfg.daily_cap,
+    });
+    ElMessage.success('发布节奏已保存（间隔/窗口/日限）');
   } catch (e) { ElMessage.error('保存失败'); }
+}
+
+/* 违禁词库（ROADMAP P0.2：提交上架前服务端会硬阻断命中词） */
+const wordsDlg = ref(false);
+const wordsText = ref('');
+const wordsBusy = ref(false);
+async function openWords() {
+  wordsDlg.value = true;
+  if (!wordsText.value) {
+    try { const d = await http.get('/compliance/words'); wordsText.value = (d.words || []).join('\n'); } catch {}
+  }
+}
+async function saveWords() {
+  wordsBusy.value = true;
+  try {
+    const d = await http.post('/compliance/words', { words: wordsText.value.split('\n') });
+    ElMessage.success(`词库已保存（${d.count} 个词）`);
+    wordsDlg.value = false;
+  } catch (e) { ElMessage.error('保存失败'); }
+  finally { wordsBusy.value = false; }
 }
 const gateBusy = ref(false);
 const submitting = ref(false);

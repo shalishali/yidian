@@ -7,6 +7,7 @@ import { Repository } from 'typeorm';
 import axios, { AxiosInstance } from 'axios';
 import { BasicConfig, DeliveryConfig } from '../database/entities';
 import { LogService, LogModule } from './log.service';
+import { ComplianceModule, ComplianceService } from './compliance.module';
 
 /**
  * 网盘连接器（xy webui :59190）代理模块 —— Part 1 网盘直选发货
@@ -233,7 +234,7 @@ export class PanService {
 
 @Controller()
 export class PanController {
-  constructor(private svc: PanService) {}
+  constructor(private svc: PanService, private compliance: ComplianceService) {}
 
   @Get('pan/status') status() { return this.svc.status(); }
 
@@ -246,12 +247,20 @@ export class PanController {
   @Post('collect/ai_chat')
   aiChat(@Body() b: any) { return this.svc.callXy('post', '/api/ai/chat', b, 90_000); }
 
-  /** 风控间隔配置（xy config.json → batch.interval_min/max） */
+  /** 风控间隔配置（xy config.json → batch.interval_min/max + 发布窗口 + 每日上限）
+   *  单位=秒（xy server.py `random.uniform(lo, hi)` 直用）。默认 1500-2400s（25-40min）：
+   *  闲鱼批量上品过快易触发人工审核/隐性限流（ROADMAP P0.1，调研：间隔~30min 一个最稳）。 */
   @Get('publish/interval')
   async getInterval() {
     const d: any = await this.svc.callXy('get', '/api/config', undefined, 15_000).catch(() => null);
     const batch = d?.batch || {};
-    return { min: Number(batch.interval_min) || 30, max: Number(batch.interval_max) || 40 };
+    return {
+      min: Number(batch.interval_min) || 1500,
+      max: Number(batch.interval_max) || 2400,
+      window_start: batch.window_start ?? 9,
+      window_end: batch.window_end ?? 23,
+      daily_cap: batch.daily_cap ?? 30,
+    };
   }
 
   @Post('publish/interval')
@@ -259,9 +268,31 @@ export class PanController {
     // xy 没有单独改 batch 的端点——直接更新 config
     const cfg: any = await this.svc.callXy('get', '/api/config', undefined, 15_000).catch(() => null);
     if (!cfg) return { ok: false, reason: 'xy 配置读取失败' };
-    cfg.batch = { ...(cfg.batch || {}), interval_min: Math.max(5, Number(b.min) || 30), interval_max: Math.max(5, Number(b.max) || 40) };
+    const lo = Math.max(30, Number(b.min) || 1500);
+    const hi = Math.max(lo, Number(b.max) || 2400);
+    cfg.batch = {
+      ...(cfg.batch || {}),
+      interval_min: lo,
+      interval_max: hi,
+      // 发布窗口与每日上限：xy 侧批量循环当前未读这三个键，待上生产时接入强制执行（P0.1 xy 部分）
+      window_start: Math.min(23, Math.max(0, Number(b.window_start) ?? 9)),
+      window_end: Math.min(24, Math.max(1, Number(b.window_end) ?? 23)),
+      daily_cap: Math.min(500, Math.max(0, Number(b.daily_cap) ?? 30)),
+    };
     const r = await this.svc.callXy('post', '/api/config', cfg, 15_000).catch(() => null);
-    return { ok: !!r, min: cfg.batch.interval_min, max: cfg.batch.interval_max };
+    return {
+      ok: !!r,
+      min: cfg.batch.interval_min, max: cfg.batch.interval_max,
+      window_start: cfg.batch.window_start, window_end: cfg.batch.window_end,
+      daily_cap: cfg.batch.daily_cap,
+    };
+  }
+
+  /** 违禁词单条预检（ROADMAP P0.2）：title/desc 命中列表，空=通过 */
+  @Post('publish/check_text')
+  async checkText(@Body() b: any) {
+    const hits = await this.compliance.checkText(`${String(b?.title || '')}\n${String(b?.desc || '')}`);
+    return { hits, ok: !hits.length };
   }
 
   /** xy 上架档案的原始文件名列表（繁体/原始命名，与网盘文件名一致——用于"已上架"标记匹配） */
@@ -277,8 +308,13 @@ export class PanController {
   @Get('publish/listed_fids')
   listedFids() { return this.svc.getListedFids(); }
 
+  /** 提交上架流水线（xy 执行）——提交前违禁词硬 gate（ROADMAP P0.2：命中即阻断，不给 force 通道） */
   @Post('publish/submit')
-  publishSubmit(@Body() b: any) { return this.svc.callXy('post', '/api/publish', b, 30_000); }
+  async publishSubmit(@Body() b: any) {
+    const items: any[] = Array.isArray(b?.batch) ? b.batch : [];
+    if (items.length) await this.compliance.gateItems(items);
+    return this.svc.callXy('post', '/api/publish', b, 30_000);
+  }
 
   @Get('publish/task')
   publishTask() { return this.svc.callXy('get', '/api/task', undefined, 15_000); }
@@ -292,7 +328,7 @@ export class PanController {
 }
 
 @Module({
-  imports: [TypeOrmModule.forFeature([BasicConfig, DeliveryConfig]), LogModule],
+  imports: [TypeOrmModule.forFeature([BasicConfig, DeliveryConfig]), LogModule, ComplianceModule],
   controllers: [PanController],
   providers: [PanService],
   exports: [PanService],

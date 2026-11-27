@@ -20,6 +20,7 @@ import { ConnectorModule } from './modules/connector.module';
 import { EngineModule } from './modules/engine.module';
 import { TasksModule } from './modules/tasks.module';
 import { PanModule } from './modules/pan.module';
+import { ComplianceModule } from './modules/compliance.module';
 import { PipelineModule } from './modules/pipeline.module';
 import { YdisksModule } from './modules/ydisks.module';
 import { CollectModule } from './modules/collect.module';
@@ -46,6 +47,7 @@ import { PushModule } from './modules/push.module';
     CollectModule,
     PushModule,
     PanModule,
+    ComplianceModule,
     PipelineModule,
   ],
   providers: [
