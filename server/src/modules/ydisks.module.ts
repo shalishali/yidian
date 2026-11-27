@@ -361,7 +361,11 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         if (!p) p = this.productRepo.create({ goodsId, nickId: String(it.cookie_id || 'ydisks') });
         p.storeName = String(it.item_title || it.title || p.storeName || goodsId);
         p.nickId = String(it.cookie_id || p.nickId || 'ydisks');
-        if (image) { p.picUrl = image; p.sliderImage = [image]; }
+        if (image) {
+          // 主图用 mtop 的闲鱼 CDN 图（真实在售图）；轮播多图已有（pipeline 回写的代理 URL）则保留，不覆盖回单图
+          p.picUrl = image;
+          if (!p.sliderImage?.length) p.sliderImage = [image];
+        }
         if (price > 0) p.price = price;
         p.itemStatus = 1; p.isShow = 1; p.isVirtual = 1;
         // 新商品默认开自动擦亮（轮换 3 个时段防风控）

@@ -41,7 +41,7 @@
         <el-table-column label="商品" min-width="300">
           <template #default="{ row }">
             <div style="display:flex;gap:10px;align-items:center;cursor:pointer;">
-              <el-image :src="row.picUrl" fit="cover" style="width:52px;height:52px;border-radius:8px;flex-shrink:0;" :preview-src-list="row.slider_image">
+              <el-image :src="row.picUrl" fit="cover" style="width:52px;height:52px;border-radius:8px;flex-shrink:0;" :preview-src-list="row.slider_image && row.slider_image.length ? row.slider_image : (row.picUrl ? [row.picUrl] : [])">
                 <template #error><div style="width:52px;height:52px;border-radius:8px;background:#F0EFFA;display:grid;place-items:center;color:#B8BDD4;"><el-icon><Picture /></el-icon></div></template>
                 <template #placeholder><div style="width:52px;height:52px;border-radius:8px;background:#F0EFFA;"></div></template>
               </el-image>

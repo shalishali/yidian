@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import { Product, DeliveryConfig, BasicConfig, OperationLog } from '../database/entities';
 import { LogService, LogModule } from './log.service';
 import { Public } from '../common/index';
+import { xyImageUrl } from './pan.module';
 
 /**
  * 批量上架流水线回写 —— Part 2（整合方案 4.2）
@@ -108,21 +109,23 @@ export class PipelineService implements OnModuleInit {
     const title = String(body?.title || body?.name || `流水线商品 ${itemId}`);
     const price = Number(body?.price || 0);
     const wpTxt = String(body?.delivery_text || '');
+    // xy 回传的是本地图片路径 → 转成 yidian 图片代理 URL（http 开头的原样保留）
     const images: string[] = Array.isArray(body?.images) ? body.images.filter(Boolean) : [];
+    const imgUrls = images.map((p) => (String(p).startsWith('http') ? String(p) : xyImageUrl(String(p))));
 
     // upsert 商品档案（店铺归属用占位账号 ydisks，列表展示"Ydisks 托管"）
     let product = await this.productRepo.findOne({ where: { goodsId: itemId } });
     if (!product) {
       product = this.productRepo.create({
-        goodsId: itemId, nickId: 'ydisks', storeName: title, picUrl: images[0] || '',
+        goodsId: itemId, nickId: 'ydisks', storeName: title, picUrl: imgUrls[0] || '',
       });
     }
     product.nickId = product.nickId || 'ydisks';
     product.storeName = title;
     product.price = price;
-    if (images.length) {
-      product.picUrl = images[0];
-      product.sliderImage = images;
+    if (imgUrls.length) {
+      product.picUrl = imgUrls[0];
+      product.sliderImage = imgUrls;
     }
     product.itemStatus = 1;
     product.isShow = 1;

@@ -1,13 +1,23 @@
 import {
   Controller, Get, Post, Query, Body, Injectable, Module,
-  HttpException, HttpStatus,
+  HttpException, HttpStatus, StreamableFile,
 } from '@nestjs/common';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import axios, { AxiosInstance } from 'axios';
+import * as crypto from 'crypto';
 import { BasicConfig, DeliveryConfig } from '../database/entities';
 import { LogService, LogModule } from './log.service';
 import { ComplianceModule, ComplianceService } from './compliance.module';
+import { Public, Raw } from '../common/index';
+import { JWT_SECRET } from '../common/auth.guard';
+
+/** xy 本地图片路径 → yidian 图片代理 URL（pipeline webhook 入库时转换用）。
+ *  t = HMAC(path) 短令牌：路由 @Public（<img> 标签带不了鉴权头），靠 t 防任意路径探测。 */
+export function xyImageUrl(path: string): string {
+  const t = crypto.createHash('sha256').update(JWT_SECRET + path).digest('hex').slice(0, 16);
+  return `/adminapi/pan/image?path=${encodeURIComponent(path)}&t=${t}`;
+}
 
 /**
  * 网盘连接器（xy webui :59190）代理模块 —— Part 1 网盘直选发货
@@ -80,6 +90,19 @@ export class PanService {
   /** 公共入口：供 ydisks 同步等模块复用（走同一 xy 会话/密码/重登逻辑） */
   async callXy(method: 'get' | 'post' | 'delete' | 'put', path: string, data?: any, timeout = 10_000) {
     return this.call(method, path, data, timeout);
+  }
+
+  /** 二进制透传（图片代理用）：GET xy 文件字节流，不做 401 重登（图片失败可整页重载） */
+  async callXyRaw(path: string, timeout = 10_000): Promise<Buffer> {
+    const { baseUrl, password } = await this.conf();
+    try {
+      await this.ensureSession(baseUrl, password);
+      const headers = this.sessionCookie ? { Cookie: this.sessionCookie } : {};
+      const r = await this.http.get(`${baseUrl}${path}`, { headers, timeout, responseType: 'arraybuffer' });
+      return Buffer.from(r.data);
+    } catch (e: any) {
+      throw this.wrapErr(e);
+    }
   }
 
   private async call(method: 'get' | 'post' | 'delete' | 'put', path: string, data?: any, timeout = 10_000) {
@@ -237,6 +260,19 @@ export class PanController {
   constructor(private svc: PanService, private compliance: ComplianceService) {}
 
   @Get('pan/status') status() { return this.svc.status(); }
+
+  /** xy 本地图片代理：前端 <img> 直接加载（无鉴权头），t 令牌校验防任意路径探测；
+   *  xy 侧 /api/fs/thumb 本身还有扩展名 + SHELF_DIR 双重限制。 */
+  @Public()
+  @Get('pan/image')
+  async image(@Query('path') path: string, @Query('t') t: string) {
+    if (!path || !t) throw new HttpException('缺少参数', HttpStatus.BAD_REQUEST);
+    const want = crypto.createHash('sha256').update(JWT_SECRET + path).digest('hex').slice(0, 16);
+    if (t !== want) throw new HttpException('图片令牌无效', HttpStatus.FORBIDDEN);
+    const buf = await this.svc.callXyRaw(`/api/fs/thumb?path=${encodeURIComponent(path)}`);
+    const type = /\.png$/i.test(path) ? 'image/png' : /\.webp$/i.test(path) ? 'image/webp' : 'image/jpeg';
+    return new Raw(new StreamableFile(buf, { type, disposition: 'inline' }));
+  }
 
   /* ============ 上架中心（网盘选文件 → AI 检测/文案 → xy 上架流水线） ============ */
 
