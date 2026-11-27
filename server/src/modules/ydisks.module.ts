@@ -102,7 +102,10 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         row.goodsId = String(o.item_id || row.goodsId || '');
         row.title = String(o.item_title || o.title || row.title || '');
         row.buyerUid = String(o.buyer_id || row.buyerUid || '');
-        row.buyerNick = String(o.buyer_id || row.buyerNick || '');   // 引擎侧无昵称，用买家ID
+        // 引擎侧无昵称: 新单先用买家ID占位; 已补全过昵称(enrichBuyerNicks)的不再覆盖回ID
+        if (!row.buyerNick || row.buyerNick === row.buyerUid) {
+          row.buyerNick = String(o.buyer_id || row.buyerNick || '');
+        }
         row.buyerName = String(o.receiver_name || row.buyerName || '');
         row.buyerPhone = String(o.receiver_phone || row.buyerPhone || '');
         row.buyerAddress = String(o.receiver_address || row.buyerAddress || '');
@@ -226,46 +229,92 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /* ---------- mtop 买家昵称补全：merchant.sold.get -> buyerInfoVO.userNick ---------- */
+  /* ---------- 买家昵称补全 ----------
+     主源(2026-11-28)：引擎 SQLite chat_sessions（buyer_id→buyer_name）——买家收过发货消息
+     就有会话记录，本地直读不依赖 mtop 网页会话登录（旧 mtop 源因网页会话长期未登录
+     从未生效，订单列表买家列一直是数字 ID）。
+     兜底：mtop merchant.sold.get（网页会话可用时补充最新 60 单）。 */
+  private nickFromEngineSessions(): Map<string, string> {
+    const m = new Map<string, string>();
+    try {
+      const Database = require('better-sqlite3');
+      const db = new Database(process.env.ENGINE_DB || '/var/lib/ydisks-xianyu-helper/data/xianyu_data.db', { readonly: true });
+      try {
+        // 源1: 会话表 buyer_name(部分会话有)
+        const rows: any[] = db.prepare(
+          `SELECT buyer_id, buyer_name FROM chat_sessions
+           WHERE buyer_id != '' AND buyer_name != ''
+           ORDER BY updated_at ASC`).all();   // 升序: 同 buyer 多会话取最新名
+        for (const r of rows) m.set(String(r.buyer_id), String(r.buyer_name));
+        // 源2: 买家主动发来的消息 sender_name(收货后回话的买家)
+        const msgs: any[] = db.prepare(
+          `SELECT sender_id, sender_name FROM chat_messages
+           WHERE direction = 'incoming' AND sender_id != '' AND sender_name != ''
+           ORDER BY created_at ASC`).all();
+        for (const r of msgs) m.set(String(r.sender_id), String(r.sender_name));
+      } finally { db.close(); }
+    } catch { /* 引擎库不可读 → 空 Map, 走 mtop 兜底 */ }
+    return m;
+  }
+
   async enrichBuyerNicks(): Promise<number> {
     const needFix = await this.orderRepo.createQueryBuilder('o')
       .where("o.buyerNick = o.buyerUid OR o.buyerNick IS NULL OR o.buyerNick = ''")
       .andWhere('o.isReal = 1')
-      .take(50)
+      .take(500)
       .getMany();
     if (!needFix.length) return 0;
 
-    const nickMap = new Map<string, string>();
-    for (let page = 1; page <= 3; page++) {
-      try {
-        const r: any = await this.pan.callXy('post', '/api/mtop/call', {
-          api: 'mtop.taobao.idle.trade.merchant.sold.get',
-          data: { pageNumber: page, pageSize: 20 }, version: '1.0',
-        }, 60_000);
-        const ret0 = String((r?.ret || [])[0] || '');
-        if (!ret0.includes('SUCCESS')) break;
-        const items = (((r?.data || {}).module || {}).items) || [];
-        if (!items.length) break;
-        for (const it of items) {
-          const vo = it.buyerInfoVO || {};
-          const bid = String(vo.buyerId || '');
-          const nick = String(vo.userNick || '');
-          if (bid && nick) nickMap.set(bid, nick);
-        }
-        if (items.length < 20) break;
-      } catch { break; }
-    }
+    const nickMap = this.nickFromEngineSessions();
 
     let n = 0;
     for (const o of needFix) {
-      const nick = nickMap.get(String(o.buyerUid));
+      const nick = nickMap.get(String(o.buyerUid || ''));
       if (nick && nick !== o.buyerUid) {
         o.buyerNick = nick;
         await this.orderRepo.save(o);
         n++;
       }
     }
-    if (n) await this.logs.add('系统', 'mtop 补全 ' + n + ' 笔订单的买家昵称', 1);
+    if (n) await this.logs.add('系统', `会话表补全 ${n} 笔订单的买家昵称`, 1);
+
+    // mtop 兜底(网页会话可用时): 只处理仍未补上的
+    if (n < needFix.length) {
+      const still = needFix.filter((o) => nickMap.get(String(o.buyerUid || '')) !== o.buyerNick || o.buyerNick === o.buyerUid);
+      if (still.length) {
+        const mtopMap = new Map<string, string>();
+        for (let page = 1; page <= 3; page++) {
+          try {
+            const r: any = await this.pan.callXy('post', '/api/mtop/call', {
+              api: 'mtop.taobao.idle.trade.merchant.sold.get',
+              data: { pageNumber: page, pageSize: 20 }, version: '1.0',
+            }, 60_000);
+            const ret0 = String((r?.ret || [])[0] || '');
+            if (!ret0.includes('SUCCESS')) break;
+            const items = (((r?.data || {}).module || {}).items) || [];
+            if (!items.length) break;
+            for (const it of items) {
+              const vo = it.buyerInfoVO || {};
+              const bid = String(vo.buyerId || '');
+              const nick = String(vo.userNick || '');
+              if (bid && nick) mtopMap.set(bid, nick);
+            }
+            if (items.length < 20) break;
+          } catch { break; }
+        }
+        let m = 0;
+        for (const o of still) {
+          const nick = mtopMap.get(String(o.buyerUid || ''));
+          if (nick && nick !== o.buyerUid && (o.buyerNick === o.buyerUid || !o.buyerNick)) {
+            o.buyerNick = nick;
+            await this.orderRepo.save(o);
+            m++;
+          }
+        }
+        if (m) await this.logs.add('系统', `mtop 补全 ${m} 笔订单的买家昵称`, 1);
+        n += m;
+      }
+    }
     return n;
   }
   /* ---------- 商品同步（双源，2026-11-19） ----------
