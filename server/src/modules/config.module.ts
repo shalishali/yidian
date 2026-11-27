@@ -42,9 +42,17 @@ export class ConfigService {
     }
     if (t === 1) {
       const decl = await this.getJson('shipping_declaration', { template: '' });
+      // P0.3 发货话术安全化：拆两条配置（问候语 / 链接包装语）
+      const split = await this.getJson('ship_split_cfg', {
+        enabled: 1,
+        thanks: '感谢购买《{书名}》～您的资料已经备好，这就为您安排发送😊',
+        wrap: '【资料已备好，请点此保存】',
+      });
       return {
         ...decl,
+        ship_split: { enabled: Number(split.enabled ? 1 : 0), thanks: String(split.thanks || ''), wrap: String(split.wrap || '') },
         placeholders: ['{订单编号}', '{用户名称}', '{发货声明链接}'],
+        ship_placeholders: ['{书名}', '{用户名称}', '{订单编号}'],
       };
     }
     const shield = await this.getJson('shield', { enabled: 0, auto_close_order: 0 });
@@ -63,6 +71,15 @@ export class ConfigService {
       await this.setJson('basics', merged);
     } else if (type === '1') {
       await this.setJson('shipping_declaration', { template: String(body.template || '') });
+      if (body.ship_split !== undefined) {
+        const cur = await this.getJson('ship_split_cfg', {});
+        const s = { ...cur, ...body.ship_split };
+        await this.setJson('ship_split_cfg', {
+          enabled: Number(s.enabled ? 1 : 0),
+          thanks: String(s.thanks || '').slice(0, 300),
+          wrap: String(s.wrap || '').slice(0, 100),
+        });
+      }
     } else {
       if (body.shield !== undefined) await this.setJson('shield', body.shield);
       if (body.auto_close_pending !== undefined) await this.setJson('auto_close_pending', body.auto_close_pending);

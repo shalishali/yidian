@@ -344,16 +344,25 @@ export class PanController {
   @Get('publish/listed_fids')
   listedFids() { return this.svc.getListedFids(); }
 
-  /** 提交上架流水线（xy 执行）——提交前违禁词硬 gate（ROADMAP P0.2：命中即阻断，不给 force 通道） */
+  /** 提交上架流水线（xy 执行）——提交前违禁词硬 gate（ROADMAP P0.2：命中即阻断，不给 force 通道）+ P0.4 来源白名单 gate */
   @Post('publish/submit')
   async publishSubmit(@Body() b: any) {
     const items: any[] = Array.isArray(b?.batch) ? b.batch : [];
-    if (items.length) await this.compliance.gateItems(items);
+    if (items.length) {
+      await this.compliance.gateItems(items);
+      this.compliance.gateSources(items.map((it, idx) => ({ idx, title: String(it?.title || it?.name || ''), source: it?.source ?? null })));
+    }
     return this.svc.callXy('post', '/api/publish', b, 30_000);
   }
 
   @Get('publish/task')
   publishTask() { return this.svc.callXy('get', '/api/task', undefined, 15_000); }
+
+  /** P0.5 主图查重报告（xy 全库 pHash 相似组，首次扫描较慢） */
+  @Get('pan/phash_report')
+  phashReport() { return this.svc.callXy('get', '/api/phash/report', undefined, 180_000); }
+  @Post('pan/phash_check')
+  phashCheck(@Body() b: any) { return this.svc.callXy('post', '/api/phash/check', b, 60_000); }
   @Post('pan/qrcode') qrcode() { return this.svc.qrcode(); }
   @Get('pan/files') files(@Query('parent') parent: string) { return this.svc.files(parent); }
   @Get('pan/folder_stats') folderStats(@Query('parent') parent: string) { return this.svc.folderStats(parent); }

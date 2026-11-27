@@ -38,6 +38,17 @@ export const DEFAULT_BANNED_WORDS: string[] = [
 const KV_KEY = 'banned_words';
 const MAX_WORDS = 500;
 
+/** P0.4 库存来源分级（古籍电子档版权风险）：白名单制——只有标注为安全来源的商品才允许上架/重发布 */
+export const SOURCE_TYPES: Record<string, string> = {
+  self_scan: '自扫描（自己扫描的古籍）',
+  public_scan: '公有域扫描（1911年前原件扫描/无点校白文本）',
+  collated: '点校本（出版社点校整理）',
+  modern_reprint: '现代整理影印本',
+  database: '数据库/商业产品',
+};
+/** 允许上架的来源（白名单）。点校本/现代整理/数据库=默认禁发（版权红线） */
+export const SOURCE_ALLOWED: string[] = ['self_scan', 'public_scan'];
+
 @Injectable()
 export class ComplianceService {
   constructor(
@@ -101,6 +112,22 @@ export class ComplianceService {
       HttpStatus.BAD_REQUEST,
     );
   }
+
+  /** P0.4 来源 gate（白名单制）：未标注=禁发；点校本/现代整理/数据库=禁发 */
+  gateSources(sources: { idx: number; title: string; source?: string | null }[]): void {
+    const bad = sources.filter((s) => !SOURCE_ALLOWED.includes(String(s.source || '').trim()));
+    if (!bad.length) return;
+    const detail = bad.slice(0, 3).map((b) => {
+      const src = String(b.source || '').trim();
+      const label = SOURCE_TYPES[src] || (src ? `未知来源(${src})` : '未标注');
+      return `第${b.idx + 1}项「${(b.title || '').slice(0, 30)}」${label}`;
+    }).join('；');
+    const more = bad.length > 3 ? `（共 ${bad.length} 项不合规）` : '';
+    throw new HttpException(
+      `来源标记阻断${more}：${detail} —— 仅「自扫描 / 公有域扫描」可上架（点校本与现代整理本有版权风险），请先在商品列表批量标注来源`,
+      HttpStatus.BAD_REQUEST,
+    );
+  }
 }
 
 @Controller()
@@ -111,6 +138,12 @@ export class ComplianceController {
   async words() {
     const list = await this.svc.getWords();
     return { words: list, count: list.length };
+  }
+
+  /** P0.4：来源类型字典（前端下拉用） */
+  @Get('compliance/source_types')
+  async sourceTypes() {
+    return { types: SOURCE_TYPES, allowed: SOURCE_ALLOWED };
   }
 
   @Post('compliance/words')

@@ -21,7 +21,22 @@
         </el-tab-pane>
 
         <el-tab-pane label="发货声明" name="1">
+          <el-alert type="info" :closable="false" style="margin-bottom:12px;"
+            title="发货话术已按防封要求拆为两条：第一条纯感谢问候（不含链接/卡密），第二条才是资料链接。链接消息带中性包装语，避免「网盘/直发」等敏感字眼。" />
           <el-form label-width="130px">
+            <el-form-item label="拆分发送">
+              <el-switch v-model="split.enabled" :active-value="1" :inactive-value="0" />
+              <span class="tip">开启后先发问候语再发资料（关闭则单条合并发送）</span>
+            </el-form-item>
+            <el-form-item label="第一条·问候语">
+              <el-input v-model="split.thanks" type="textarea" :rows="2" style="max-width:560px;"
+                placeholder="感谢购买《{书名}》～您的资料已经备好，这就为您安排发送😊" />
+              <el-tag v-for="p in shipPlaceholders" :key="p" style="cursor:pointer;margin-right:8px;margin-top:6px;" @click="split.thanks += p">{{ p }}</el-tag>
+            </el-form-item>
+            <el-form-item label="链接包装语">
+              <el-input v-model="split.wrap" style="max-width:560px;" placeholder="【资料已备好，请点此保存】" />
+              <span class="tip">置于第二条消息首行，弱化「网盘链接」直接出现</span>
+            </el-form-item>
             <el-form-item label="声明模板">
               <el-input v-model="decl.template" type="textarea" :rows="4" style="max-width:560px;"
                 placeholder="亲爱的{用户名称}，您的订单{订单编号}已自动发货…" />
@@ -87,29 +102,62 @@
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import http from '../../api';
 
 const tab = ref('0');
 const basics = reactive({ automatic_shipping: 1, free_reply: 1, seeking_flowers: 1 });
 const decl = reactive({ template: '', placeholders: ['{订单编号}', '{用户名称}', '{发货声明链接}'] });
+const shipPlaceholders = ['{书名}', '{用户名称}', '{订单编号}'];
+const split = reactive({ enabled: 1, thanks: '感谢购买《{书名}》～您的资料已经备好，这就为您安排发送😊', wrap: '【资料已备好，请点此保存】' });
 const shield = reactive({ enabled: 0, auto_close_order: 0 });
 const notify = reactive({ binded: false, bind_name: '', switches: {} });
 
 async function load() {
   Object.assign(basics, await http.get('/home/yudian_config/edit_basics/0'));
-  Object.assign(decl, await http.get('/home/yudian_config/edit_basics/1'));
+  const t1 = await http.get('/home/yudian_config/edit_basics/1');
+  Object.assign(decl, t1);
+  if (t1.ship_split) Object.assign(split, t1.ship_split);
   const t2 = await http.get('/home/yudian_config/edit_basics/2');
   Object.assign(shield, t2.shield || {});
   const n = await http.get('/home/NotifyConfig/notify_list');
   Object.assign(notify, n);
 }
 
+/** 违禁词预检（警示不阻断）——命中时弹确认，用户可坚持保存 */
+async function warnIfBanned(text, what) {
+  if (!text || !text.trim()) return;
+  try {
+    const r = await http.post('/publish/check_text', { title: '', desc: text });
+    if (r && r.hits && r.hits.length) {
+      await ElMessageBox.confirm(
+        `${what} 命中违禁词：${r.hits.join('、')}。这类词是闲鱼虚拟商品风控高危词，出现在买家消息里可能触发处罚。仍要保存吗？`,
+        '发货话术违禁词警告',
+        { confirmButtonText: '仍要保存', cancelButtonText: '回去改', type: 'warning' },
+      );
+    }
+  } catch (e) {
+    if (e === 'cancel' || e?.message === 'cancel') throw new Error('cancel');
+    throw e;
+  }
+}
+
 async function save() {
   if (tab.value === '0') {
     await http.post('/home/config/save_basics', { ...basics, type: '0' });
   } else if (tab.value === '1') {
-    await http.post('/home/config/save_basics', { template: decl.template, type: '1' });
+    try {
+      await warnIfBanned(split.thanks, '问候语');
+      await warnIfBanned(split.wrap, '链接包装语');
+      await warnIfBanned(decl.template, '声明模板');
+    } catch (e) {
+      if (e?.message === 'cancel' || e === 'cancel') return; // 用户选择回去改
+      throw e;
+    }
+    await http.post('/home/config/save_basics', {
+      template: decl.template, type: '1',
+      ship_split: { enabled: split.enabled, thanks: split.thanks, wrap: split.wrap },
+    });
   } else if (tab.value === '2') {
     await http.post('/home/shield_config', shield);
   } else if (tab.value === '3') {

@@ -82,6 +82,9 @@ export class Product {
   isVirtual: number;
   @Column({ type: 'integer', default: 0 })
   virtualType: number;
+  /** P0.4 库存来源标记（版权风险分级）：self_scan=自扫描 public_scan=公有域扫描 collated=点校本 modern_reprint=现代整理影印 database=数据库 —— 后三类默认禁发 */
+  @Column({ type: 'text', nullable: true })
+  sourceType: string | null;
   @Column({ type: 'integer', default: 0 })
   exposure: number;                  // 曝光
   @Column({ type: 'integer', default: 0 })

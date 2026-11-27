@@ -33,11 +33,19 @@
         </el-select>
         <el-button type="primary" :icon="Search" @click="load(1)">查询</el-button>
         <el-button :icon="Refresh" :loading="syncing" @click="syncNow">同步商品</el-button>
+        <template v-if="selected.length">
+          <el-divider direction="vertical" />
+          <span class="tip">已选 {{ selected.length }} 项</span>
+          <el-select v-model="batchSource" placeholder="批量标注来源" style="width:230px" @change="batchSetSource">
+            <el-option v-for="(label, key) in sourceTypes" :key="key" :label="label" :value="key" />
+          </el-select>
+        </template>
         <div class="grow"></div>
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
       </div>
 
-      <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail">
+      <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail" @selection-change="(s) => (selected = s)">
+        <el-table-column type="selection" width="42" />
         <el-table-column label="商品" min-width="300">
           <template #default="{ row }">
             <div style="display:flex;gap:10px;align-items:center;cursor:pointer;">
@@ -67,6 +75,17 @@
         <el-table-column label="库存" width="80">
           <template #default="{ row }">
             <span :style="row.quan <= 0 ? 'color:#F56C6C;font-weight:700' : ''">{{ row.quan }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="来源" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.source_type && sourceTypes[row.source_type]"
+              :type="sourceAllowed.includes(row.source_type) ? 'success' : 'danger'" size="small" effect="light">
+              {{ sourceTypes[row.source_type].split('（')[0] }}
+            </el-tag>
+            <el-tooltip v-else content="未标注来源：上架提交/编辑重发布会被白名单拦截（点校本/现代整理本=版权红线）" placement="top">
+              <el-tag type="danger" size="small" effect="plain">未标注</el-tag>
+            </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column label="发货配置" width="120">
@@ -226,6 +245,34 @@ const header = ref({ total: 0 });
 const shops = ref([]);
 const loading = ref(false);
 
+// P0.4 来源标注（白名单外/未标注在发布与重发布时被拦截）
+const selected = ref([]);
+const batchSource = ref('');
+const sourceTypes = ref({});
+const sourceAllowed = ref([]);
+(async () => {
+  const d = await http.get('/compliance/source_types').catch(() => null);
+  if (d) { sourceTypes.value = d.types || {}; sourceAllowed.value = d.allowed || []; }
+})();
+async function batchSetSource(v) {
+  if (!v || !selected.value.length) return;
+  const ids = selected.value.map((r) => r.goods_id);
+  try {
+    await ElMessageBox.confirm(
+      `将 ${ids.length} 个商品标注为「${sourceTypes.value[v] || v}」？${['collated', 'modern_reprint', 'database'].includes(v) ? '该来源属版权风险类，之后无法上架/重发布。' : ''}`,
+      '批量标注库存来源',
+      { confirmButtonText: '标注', cancelButtonText: '取消', type: 'info' },
+    );
+  } catch { batchSource.value = ''; return; }
+  try {
+    const r = await http.post('/product/product/source', { goods_ids: ids, source_type: v });
+    ElMessage.success(`已标注 ${r.affected || ids.length} 个商品`);
+    load(); loadHeader();
+  } catch (e) {
+    ElMessage.error('标注失败：' + String(e?.message || e).slice(0, 100));
+  } finally { batchSource.value = ''; }
+}
+
 // 商品详情抽屉
 const detailVisible = ref(false);
 const detailRow = ref(null);
@@ -236,7 +283,7 @@ async function showDetail(row, _col, event) {
   // 点了按钮/下拉/链接不弹详情（让按钮自己的动作执行）
   if (event?.target?.closest('button') || event?.target?.closest('.el-dropdown')
     || event?.target?.closest('.el-button') || event?.target?.closest('a')
-    || event?.target?.closest('.el-image')) {
+    || event?.target?.closest('.el-image') || event?.target?.closest('.el-checkbox')) {
     return;
   }
   detailRow.value = row;

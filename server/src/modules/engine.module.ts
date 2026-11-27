@@ -104,6 +104,29 @@ export class EngineService {
     return parts.join('\n');
   }
 
+  /** P0.3 发货话术安全化：拆两条发送配置（basic_config.ship_split_cfg，配置页 Tab1 维护） */
+  private async getSplitCfg(): Promise<{ enabled: number; thanks: string; wrap: string }> {
+    const d = await this.basic('ship_split_cfg', {
+      enabled: 1,
+      thanks: '感谢购买《{书名}》～您的资料已经备好，这就为您安排发送😊',
+      wrap: '【资料已备好，请点此保存】',
+    });
+    return {
+      enabled: Number((d as any).enabled ?? 1),
+      thanks: String((d as any).thanks || ''),
+      wrap: String((d as any).wrap || ''),
+    };
+  }
+
+  /** 感谢语占位渲染：{书名}{用户名称}{订单编号} */
+  private renderThanks(tpl: string, order: XyOrder): string {
+    const title = String(order.title || '资料').slice(0, 30);
+    return (tpl || '')
+      .replace(/\{书名\}/g, title)
+      .replace(/\{用户名称\}/g, order.buyerNick || '买家')
+      .replace(/\{订单编号\}/g, order.orderId);
+  }
+
   /**
    * 自动发货主流程（02§7）
    * manual=true 表示手动补发（跳过总开关/黑名单/自动评价）
@@ -368,8 +391,16 @@ export class EngineService {
       if (decl0?.template) { await this.getDeclBase(); preview += '\n' + this.renderDeclaration(decl0.template, order); }
       const ev0 = cfg.shippingEvidence || { open: 0, txt: '' };
       if (Number(ev0.open)) preview += '\n' + (ev0.txt || '');
+      // P0.3：演练预览按真实发送形态展示两条消息
+      const split0 = await this.getSplitCfg();
+      const thanks0 = this.renderThanks(split0.thanks, order);
+      if (split0.enabled && thanks0) {
+        preview = `【第一条·问候】\n${thanks0}\n\n【第二条·资料】\n${[split0.wrap, preview].filter(Boolean).join('\n')}`;
+      } else if (split0.wrap) {
+        preview = `${split0.wrap}\n${preview}`;
+      }
       await this.orderLog(orderId, 'Mode B 发货 [演练]', true,
-        `live 未开启，未真实发送、未取卡。将发送的消息：\n${preview.slice(0, 300)}`);
+        `live 未开启，未真实发送、未取卡。将发送的消息：\n${preview.slice(0, 400)}`);
       await this.logs.add('自动发货', `真实订单 ${orderId} [演练] 决策完成未外发`, 1);
       return { ok: true, drill: true, message: preview };
     }
@@ -423,12 +454,30 @@ export class EngineService {
     const evidence = cfg.shippingEvidence || { open: 0, txt: '' };
     if (Number(evidence.open)) message += '\n' + (evidence.txt || '');
 
+    // ---- P0.3 发货话术安全化：拆两条发送 ----
+    // 第一条·问候（感谢语，无链接无卡密）：失败只记日志继续——资料消息才是关键路径
+    // 第二条·资料（链接包装语 + 完整发货内容）：失败走既有回滚（状态回滚+退卡）
+    const split = await this.getSplitCfg();
+    const thanks = this.renderThanks(split.thanks, order);
+    let sendText = message;
+    if (split.enabled && thanks) {
+      const t1 = await this.sendRealMessage(order, thanks);
+      await this.orderLog(orderId, 'Mode B 发消息①问候', t1.ok,
+        t1.ok ? thanks.slice(0, 150) : `发送失败（${t1.reason}），继续发送资料消息`);
+      if (split.wrap) sendText = `${split.wrap}\n${message}`;
+      // 快照/日志按两段完整形态记录
+      message = `【第一条·问候】\n${thanks}\n———\n【第二条·资料】\n${sendText}`;
+    } else if (split.wrap) {
+      sendText = `${split.wrap}\n${message}`;
+      message = sendText;
+    }
+
     // ---- 真实执行：查会话 → 发消息 → 确认发货 ----
     // 审查修复(P0-1/P0-3): 双发链根除——
     //  消息发送失败: 回滚锁单 + 退卡(cdk) + 不扣库存, 订单回待发货可安全重试
     //  消息发送成功但确认失败: 保持状态2(货已发出!), 标记 confirm_pending 并推通知,
     //    绝不回滚状态(曾致"已发货被打回待发货→人工再发=双发"), 人工只需补"确认"动作
-    const sent = await this.sendRealMessage(order, message);
+    const sent = await this.sendRealMessage(order, sendText);
 
     if (!sent.ok) {
       await this.rollbackClaim(orderId, prevStatus, prevSendTime, claimIso);

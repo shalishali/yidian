@@ -10,6 +10,7 @@ import {
 } from '../database/entities';
 import { CATEGORY_TREE, categoryProperties } from '../database/categories';
 import { LogService, LogModule } from './log.service';
+import { SOURCE_TYPES } from './compliance.module';
 
 const DISK_TYPES: Record<number, string> = { 1: '夸克网盘', 2: '百度网盘', 3: '阿里云盘', 4: '天翼云盘', 5: '迅雷云盘' };
 export { DISK_TYPES };
@@ -105,6 +106,7 @@ export class ProductService {
         presale: p.presale, presale_day: p.presaleDay,
         is_limit: p.isLimit, limit_type: p.limitType, limit_num: p.limitNum,
         command_word: p.commandWord,
+        source_type: p.sourceType || null,
         created_at: p.createdAt,
       })),
       count: total,
@@ -332,6 +334,15 @@ export class ProductService {
     await this.logs.add('商品', `${on ? '上架' : '下架'}「${p.storeName}」`, 1, `goods_id=${goodsId}`);
     return on ? '已上架' : '已下架';
   }
+
+  /** P0.4 批量标注库存来源（白名单外来源在发布/重发布时被 gate 拦截） */
+  async setSource(goodsIds: string[], sourceType: string, adminId: number) {
+    if (!Array.isArray(goodsIds) || !goodsIds.length) throw new HttpException('请选择商品', HttpStatus.BAD_REQUEST);
+    if (!SOURCE_TYPES[sourceType]) throw new HttpException(`未知来源类型：${sourceType}`, HttpStatus.BAD_REQUEST);
+    const res = await this.productRepo.update({ goodsId: In(goodsIds) }, { sourceType });
+    await this.logs.add('商品', `批量标注来源「${SOURCE_TYPES[sourceType]}」×${goodsIds.length}`, 1, `affected=${res.affected}`, adminId);
+    return { affected: res.affected };
+  }
 }
 
 @Controller()
@@ -388,6 +399,12 @@ export class ProductController {
 
   @Delete('product/product/delete/:goodsId/delete')
   remove(@Param('goodsId') id: string, @Req() req: any) { return this.svc.delete(id, req.adminId); }
+
+  /** P0.4 批量标注库存来源 */
+  @Post('product/product/source')
+  setSource(@Body() b: any, @Req() req: any) {
+    return this.svc.setSource(Array.isArray(b?.goods_ids) ? b.goods_ids.map(String) : [], String(b?.source_type || ''), req.adminId);
+  }
 
   @Put('product/product/set_groupon/:goodsId/:nick')
   setGroupon(@Param('goodsId') id: string, @Param('nick') nick: string, @Query('price') price: string) {

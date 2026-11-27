@@ -78,6 +78,14 @@
                 <div style="display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
                   <el-button size="small" type="primary" :loading="gateBusy" @click="gateAll">🛡 全部 AI 风控检测</el-button>
                   <el-button size="small" @click="applyPriceAll">统一价格</el-button>
+                  <el-tooltip content="P0.4 库存来源白名单：默认「自扫描」。点校本/现代整理影印/数据库属版权风险类，被禁选——此类资料不要上架。" placement="top">
+                    <span style="font-size:12px;color:var(--yd-ink-2);">
+                      来源 <el-select v-model="batchSource" size="small" style="width:92px;" @change="applySourceAll">
+                        <el-option v-for="(label, key) in sourceTypes" :key="key" :value="key" :label="label.split('（')[0]"
+                          :disabled="!sourceAllowed.includes(key)" />
+                      </el-select>
+                    </span>
+                  </el-tooltip>
                   <el-checkbox v-model="force" style="margin-left:4px;">强制发布</el-checkbox>
                   <el-tooltip content="批量上架时每个商品之间的随机等待，防闲鱼风控。默认 25~40 分钟：批量上品过快易触发人工审核/隐性限流。冷却期间会后台预上传下一个文件，不浪费时间。" placement="top">
                     <span style="font-size:12px;color:var(--yd-ink-2);margin-left:8px;cursor:help;">
@@ -95,6 +103,7 @@
                     </span>
                   </el-tooltip>
                   <el-button size="small" plain @click="openWords">🚫 违禁词库</el-button>
+                  <el-button size="small" plain :loading="phashBusy" @click="openPhash">🖼 主图查重</el-button>
                   <div style="flex:1;"></div>
                   <el-button type="danger" size="small" plain @click="list = []">清空</el-button>
                   <el-button type="primary" :loading="submitting" :disabled="!list.length" @click="submit">
@@ -120,6 +129,14 @@
                   <el-table-column label="标题(AI 可改)" min-width="160">
                     <template #default="{ row }">
                       <el-input v-model="row.title" size="small" maxlength="30" placeholder="留空=自动" />
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="来源" width="118">
+                    <template #default="{ row }">
+                      <el-select v-model="row.source" size="small" style="width:96px;">
+                        <el-option v-for="(label, key) in sourceTypes" :key="key" :value="key" :label="label.split('（')[0]"
+                          :disabled="!sourceAllowed.includes(key)" />
+                      </el-select>
                     </template>
                   </el-table-column>
                   <el-table-column label="操作" width="130">
@@ -208,6 +225,32 @@
       <template #footer>
         <el-button @click="wordsDlg = false">取消</el-button>
         <el-button type="primary" :loading="wordsBusy" @click="saveWords">保存词库</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 主图查重（ROADMAP P0.5：防闲鱼重复铺货判定） -->
+    <el-dialog v-model="phashDlg" title="🖼 主图查重（防重复铺货）" width="640px">
+      <el-alert v-if="phashData && !phashData.group_count" type="success" :closable="false"
+        title="全库无相似主图 ✅" :description="`共索引 ${phashData.total_images || 0} 张商品图`" />
+      <template v-if="phashData && phashData.group_count">
+        <el-alert type="warning" :closable="false" style="margin-bottom:12px;"
+          :title="`发现 ${phashData.group_count} 组相似主图（${phashData.total_images} 张图）`"
+          description="闲鱼以主图 MD5+视觉相似判定重复铺货，同款≥3触发限流。发布时已自动轮换主图规避；下列组建议人工换底图（不同底图，不是加水印）。" />
+        <div style="max-height:400px;overflow-y:auto;">
+          <div v-for="(g, i) in (phashData.groups || []).slice(0, 30)" :key="i"
+            style="border:1px solid #ECEBF5;border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:12.5px;">
+            <b style="color:#E8734A;">组 {{ i + 1 }} · {{ g.count }} 张相似</b>
+            <div v-for="p in g.group" :key="p" style="color:#9A9EB8;margin-top:2px;" class="yd-mono">{{ p }}</div>
+          </div>
+          <div v-if="(phashData.groups || []).length > 30" style="color:#9A9EB8;font-size:12px;text-align:center;">
+            仅显示前 30 组（共 {{ phashData.groups.length }} 组）
+          </div>
+        </div>
+      </template>
+      <div v-else style="color:#9A9EB8;font-size:13px;">扫描中… 首次会对全库图片计算感知哈希，可能需要几十秒。</div>
+      <template #footer>
+        <el-button @click="phashDlg = false">关闭</el-button>
+        <el-button :loading="phashBusy" @click="openPhash">重新扫描</el-button>
       </template>
     </el-dialog>
   </div>
@@ -312,6 +355,15 @@ const crumbs = ref([]);
 const browsing = ref(false);
 const list = ref([]);
 const force = ref(false);
+// P0.4 来源标注：统一默认 + 每行可改
+const batchSource = ref('self_scan');
+const sourceTypes = ref({ self_scan: '自扫描', public_scan: '公有域扫描', collated: '点校本', modern_reprint: '现代整理影印', database: '数据库' });
+const sourceAllowed = ref(['self_scan', 'public_scan']);
+(async () => {
+  const d = await http.get('/compliance/source_types').catch(() => null);
+  if (d) { sourceTypes.value = d.types || sourceTypes.value; sourceAllowed.value = d.allowed || sourceAllowed.value; }
+})();
+function applySourceAll(v) { list.value.forEach((x) => { x.source = v; }); }
 const intervalCfg = reactive({ minMin: 25, maxMin: 40, window_start: 9, window_end: 23, daily_cap: 30 });
 async function loadInterval() {
   try {
@@ -353,6 +405,21 @@ async function saveWords() {
     wordsDlg.value = false;
   } catch (e) { ElMessage.error('保存失败'); }
   finally { wordsBusy.value = false; }
+}
+
+/* 主图查重（ROADMAP P0.5） */
+const phashDlg = ref(false);
+const phashBusy = ref(false);
+const phashData = ref(null);
+async function openPhash() {
+  phashDlg.value = true;
+  phashBusy.value = true;
+  try {
+    phashData.value = await http.get('/pan/phash_report', { timeout: 200000 });
+  } catch (e) {
+    ElMessage.error('查重失败：' + String(e?.message || e).slice(0, 100));
+    phashData.value = null;
+  } finally { phashBusy.value = false; }
 }
 const gateBusy = ref(false);
 const submitting = ref(false);
@@ -408,7 +475,7 @@ function fmtBytes(b) {
 
 function addToList(e) {
   if (list.value.some((x) => x.fid === e.fid)) { ElMessage.info('已在清单中'); return; }
-  list.value.push({ fid: e.fid, name: e.name, dir: !!e.dir, price: 1, gate: null, title: '', desc: '', aiBusy: false });
+  list.value.push({ fid: e.fid, name: e.name, dir: !!e.dir, price: 1, gate: null, title: '', desc: '', aiBusy: false, source: batchSource });
 }
 
 async function gateAll() {
@@ -449,7 +516,7 @@ async function submit() {
   try {
     const batch = list.value
       .filter((x) => x.gate && x.gate.ok)
-      .map((x) => ({ name: x.name, quark_name: x.name, quark_fid: x.fid, price: Number(x.price) || 1, ...(x.title ? { title: x.title } : {}), ...(x.desc ? { desc: x.desc } : {}) }));
+      .map((x) => ({ name: x.name, quark_name: x.name, quark_fid: x.fid, price: Number(x.price) || 1, source: x.source || 'self_scan', ...(x.title ? { title: x.title } : {}), ...(x.desc ? { desc: x.desc } : {}) }));
     await http.post('/publish/submit', { batch, price: batch[0]?.price ?? 1, force: force.value });
     ElMessage.success('已提交上架流水线（xy 执行：风控间隔→发布→回写）');
     pollTask();

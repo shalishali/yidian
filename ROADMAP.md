@@ -48,9 +48,13 @@
 - [x] **P0.2 违禁词自检器**（yidian 侧已落地 2026-11-28，冒烟通过；xy 侧待上生产）：词库（极限词 / 医疗功效 / 引流词 / 平台敏感词如「网盘直发」），两处卡点——① xy AI 文案生成后自动扫描替换；② yidian `/publish/submit` 前置 gate 命中即阻断。词库管理端可维护。
   - yidian 侧✅：`compliance.module.ts`（词库存 BasicConfig KV `banned_words`，默认 50 词种子）+ `POST compliance/words` 维护接口 + submit 硬阻断（force 不可绕过）+ `POST publish/check_text` 单条预检 + collect 页词库编辑对话框。
   - xy 侧（需上生产）：AI 文案生成后扫描替换（server.py _stage_unit 文案阶段）。
-- [ ] **P0.3 发货话术安全化**：发货消息拆两条（先感谢语、再资料链接），链接包装「资料已备好，点此保存」模板；模板编辑页加敏感词预检。落点：engine.composeMessage + 文案模板页。先演练模式验证再上生产。
-- [ ] **P0.4 库存来源标记 + 禁发 gate**：古籍档案加 `sourceType`（自扫描 / 公有扫描 / 点校本 / 现代整理影印 / 数据库），点校本与现代整理 = 默认禁发，preflight 拦截；存量 22402 夸克文件夹批量标注工具页（**未标注 = 禁发**白名单制）。
-- [ ] **P0.5 主图查重**：xy 封面生成改「每书取自身真实书影做底图」+ 模板池多样化；发布前 pHash 相似度预检，与在售主图重复即换底图。
+- [x] **P0.3 发货话术安全化**（yidian 侧已落地 2026-11-28；上生产待演练验证）：发货消息拆两条（先感谢语、再资料链接），链接包装「资料已备好，点此保存」模板；模板编辑页加敏感词预检。落点：engine.composeMessage + 文案模板页。先演练模式验证再上生产。
+  - yidian 侧✅：`ship_split_cfg` KV（enabled / thanks 占位 {书名}{用户名称}{订单编号} / wrap）配置于 基础配置 tab1；engine.shipReal 真实链拆两条（问候失败仅记日志继续、链接消息失败走原回滚），演练 preview 直接展示两段；Basics.vue 表单 + 保存预检（check_text 命中弹确认，不硬断）；DeliveryDrawer 发货文案保存预检同。Mode A ship 主链未动（红线）。
+- [x] **P0.4 库存来源标记 + 禁发 gate**（yidian 侧已落地 2026-11-28，冒烟通过；存量批量标注待上生产）：古籍档案加 `sourceType`（自扫描 / 公有扫描 / 点校本 / 现代整理影印 / 数据库），点校本与现代整理 = 默认禁发，preflight 拦截；存量 22402 夸克文件夹批量标注工具页（**未标注 = 禁发**白名单制）。
+  - yidian 侧✅：Product.sourceType 列（生产加列 SQL：server/sql/2026-11-28-product-source-type.sql）+ compliance.gateSources 白名单（self_scan / public_scan）+ submit / republish 前置阻断（400）+ `POST product/product/source` 批量标注 + `GET compliance/source_types` + List 多选批量标注列 + collect 上架每行来源选择（默认 self_scan，非白名单禁选）。
+- [x] **P0.5 主图查重**（代码已落地 2026-11-28，本地单测过；效果待上生产观察）：xy 封面生成改「每书取自身真实书影做底图」+ 模板池多样化；发布前 pHash 相似度预检，与在售主图重复即换底图。
+  - ✅：`D:\XY\shelf\phash.py`（8×8 dHash、汉明距离 ≤6 判重、.phash-index.json mtime 增量索引）+ shelf 发布主流程钩子（轮换主图直到与库内不重，全撞车告警不阻塞）+ `GET/POST /api/phash/report|check`（xy）+ yidian 薄代理 `pan/phash_report|phash_check` + collect 页「主图查重」全库相似组报告对话框。
+  - 真实书影底图 = PDF多图管线（pdf_images.py 渲染页已替代 make_cover 成为首选图源）；同 PDF 拆多品页不重叠。
 
 ### Phase 1 —— 3000 级铺货能力（Phase 0 验收后）
 

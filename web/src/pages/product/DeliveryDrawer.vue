@@ -211,7 +211,7 @@
 
 <script setup>
 import { ref, reactive, computed } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus, Delete, FolderOpened } from '@element-plus/icons-vue';
 import http from '../../api';
 
@@ -404,6 +404,22 @@ async function open(id, name) {
 }
 
 async function save() {
+  // P0.3 发货内容违禁词预检（警示不阻断）：网盘文案将原样发给买家，高危词易触发平台处罚
+  if (form.wp_txt && form.wp_txt.trim()) {
+    try {
+      const r = await http.post('/publish/check_text', { title: '', desc: form.wp_txt });
+      if (r && r.hits && r.hits.length) {
+        await ElMessageBox.confirm(
+          `发货内容命中违禁词：${r.hits.join('、')}。这些词出现在发给买家的消息里可能触发闲鱼虚拟商品风控，建议改用中性表述。仍要保存吗？`,
+          '发货内容违禁词警告',
+          { confirmButtonText: '仍要保存', cancelButtonText: '回去改', type: 'warning' },
+        );
+      }
+    } catch (e) {
+      if (e === 'cancel' || e === 'close') return;
+      throw e;
+    }
+  }
   saving.value = true;
   try {
     await http.post('/product/product/0', {

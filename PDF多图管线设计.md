@@ -148,7 +148,14 @@
 ③ 服务器真实发布验证（引擎/闲鱼多图上限实测）               ⏸ 等用户放行碰服务器
 ④ xy 触发 API + 按需批处理                                  ✅ 完成(本地 722025a: ensure_pdf_images
                                                               钩子×3 + POST /api/pdf_images)
-⑤ V2：嵌入图直提 + 选页调优 + pHash 联动 + 抽检面板          待做
+⑤ V2：嵌入图直提 + 选页调优 + pHash 联动 + 抽检面板          ✅ V2+phash 已完成(本地):
+   - 嵌入图直提: pdf_images.extract 主循环先试 embedded_page_image(doc,page,min_coverage=0.70)
+     (get_images→get_image_rects→最大矩形≥70%版面→extract_image 原图), 失败回退渲染档;
+     合成 embed-test.pdf(12页整页嵌入图)验证 [嵌入图] 4张 q85 31-36KB 全走直提。
+   - pHash 查重: shelf/phash.py(8×8 dHash 汉明≤6) + 发布主流程钩子(轮换主图至与库内不重,
+     全撞车仅告警不阻塞) + GET /api/phash/report|check + yidian pan/phash_report|phash_check
+     + collect 页「主图查重」对话框。单元测试(phash-root 三品)全部通过。
+   - 选页调优/抽检面板: 后置 Phase 1。
 ```
 
 ### 本地实施记录（2026-11-28, 全部未部署服务器）

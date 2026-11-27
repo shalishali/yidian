@@ -9,6 +9,7 @@ import { Public } from '../common/index';
 import { EngineService, EngineModule } from './engine.module';
 import { PushService, PushModule } from './push.module';
 import { LogService, LogModule } from './log.service';
+import { ComplianceService, ComplianceModule } from './compliance.module';
 
 /**
  * Ydisks 真实数据同步（方案 A）——把 Ydisks 托管的真实商品/订单同步进 yidian：
@@ -55,6 +56,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     private logs: LogService,
     private engine: EngineService,
     private push: PushService,
+    private compliance: ComplianceService,
   ) {}
 
   onModuleInit() {
@@ -536,8 +538,10 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     return out;
   }
 
-  /** 编辑重发布：转发 xy /api/republish */
+  /** 编辑重发布：转发 xy /api/republish —— P0.4：重发布前查 Product.sourceType，白名单外/未标注即拦截 */
   async republish(goodsId: string, patch: any) {
+    const product = await this.productRepo.findOne({ where: { goodsId } });
+    this.compliance.gateSources([{ idx: 0, title: product?.storeName || '', source: product?.sourceType ?? null }]);
     const r: any = await this.pan.callXy('post', '/api/republish', { item_id: goodsId, patch }, 30_000);
     await this.logs.add('流水线', `编辑重发布 ${goodsId} → ${r?.item_id}`, 1, JSON.stringify(patch).slice(0, 120));
     return r;
@@ -681,7 +685,7 @@ export class YdisksController {
 }
 
 @Module({
-  imports: [TypeOrmModule.forFeature([XyOrder, Product, DeliveryConfig, BasicConfig]), PanModule, EngineModule, LogModule, PushModule],
+  imports: [TypeOrmModule.forFeature([XyOrder, Product, DeliveryConfig, BasicConfig]), PanModule, EngineModule, LogModule, PushModule, ComplianceModule],
   controllers: [YdisksController],
   providers: [YdisksService],
   exports: [YdisksService],
