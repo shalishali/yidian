@@ -97,11 +97,23 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
       for (const o of all) {
         const orderId = String(o.order_id || o.orderId || '');
         if (!orderId) continue;
-        const exists = await this.orderRepo.findOne({ where: { orderId }, select: ['orderId', 'beizu'] });
+        // 部分列查询须带上守卫逻辑用到的列:
+        // - orderStatus: 状态前进判定(P1)需要真实库值; 不加载则判定恒 false——
+        //   存量单状态从不前进, 且下 sendTime 兜底每轮把已发货单擦成 null。
+        // - buyerNick/sendTime/payTime: 守卫注释「已补全过昵称不再覆盖」「保留已发货时间」
+        //   都依赖真实库值, 不加载等于没写守卫(save 会把 undefined 之外的显式值写回)。
+        const exists = await this.orderRepo.findOne({ where: { orderId },
+          select: ['orderId', 'beizu', 'orderStatus', 'buyerNick', 'sendTime', 'payTime', 'createTime', 'isBargain'] });
         const st = STATUS_MAP[String(o.order_status || o.status || '').toLowerCase()];
         const created = o.created_at ? String(o.created_at) : null;
         if (!exists) fresh += 1;
         const row = exists || this.orderRepo.create({ orderId });
+        // 审查修复(P2): repository.create() 不应用列默认值——新单 orderStatus=undefined，
+        // 状态前进判定(1 > undefined)恒 false，新单曾落库 0(待付款)；
+        // 而 Mode B 钩子要求 orderStatus===1 → 新真实订单的自动发货曾永不触发（下轮
+        // 同步状态才修正为 1，但钩子只在 !exists 时调用）。新单先归 0 再参与比较。
+        // (exists 行经上方 select 已带真实 orderStatus, 不会误归 0 覆盖已发货状态。)
+        if (row.orderStatus == null) row.orderStatus = 0;
         row.goodsId = String(o.item_id || row.goodsId || '');
         row.title = String(o.item_title || o.title || row.title || '');
         row.buyerUid = String(o.buyer_id || row.buyerUid || '');
