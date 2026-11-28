@@ -97,13 +97,17 @@ export class PipelineService implements OnModuleInit {
     if (!itemId) throw new HttpException('缺少 item_id', HttpStatus.BAD_REQUEST);
     // restock 重发回写：旧商品自动下架（新 item_id 照常建档）
     const oldItemId = String(body?.old_item_id || '');
+    let carrySource: string | null = null; // P0.4 补：重发布/重发新行的来源标记继承旧行（未标注会被 gate 拦）
     if (oldItemId && oldItemId !== itemId) {
       const oldP = await this.productRepo.findOne({ where: { goodsId: oldItemId } });
-      if (oldP && oldP.itemStatus === 1) {
-        oldP.itemStatus = 0;
-        oldP.isShow = 0;
-        await this.productRepo.save(oldP);
-        await this.logs.add('流水线', `售罄重发：旧商品「${oldP.storeName}」已下架`, 1, `${oldItemId} → ${itemId}`);
+      if (oldP) {
+        carrySource = oldP.sourceType || null;
+        if (oldP.itemStatus === 1) {
+          oldP.itemStatus = 0;
+          oldP.isShow = 0;
+          await this.productRepo.save(oldP);
+          await this.logs.add('流水线', `售罄重发：旧商品「${oldP.storeName}」已下架`, 1, `${oldItemId} → ${itemId}`);
+        }
       }
     }
     const title = String(body?.title || body?.name || `流水线商品 ${itemId}`);
@@ -130,6 +134,7 @@ export class PipelineService implements OnModuleInit {
     product.itemStatus = 1;
     product.isShow = 1;
     product.isVirtual = 1;
+    if (carrySource && !product.sourceType) product.sourceType = carrySource; // 来源标记随旧商品继承
     await this.productRepo.save(product);
 
     // upsert 发货配置（executor=ydisks：engine 跳过，Ydisks 规则发货）
