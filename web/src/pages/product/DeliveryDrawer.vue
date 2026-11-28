@@ -422,7 +422,7 @@ async function save() {
   }
   saving.value = true;
   try {
-    await http.post('/product/product/0', {
+    const res = await http.post('/product/product/0', {
       goods_id: goodsId.value,
       ...form,
       senior_state: !!form.senior_open,
@@ -437,6 +437,12 @@ async function save() {
       custom_form: customForm.value.filter((f) => f.label),
     });
     ElMessage.success('发货配置已保存');
+    // 引擎卡同步结果提示（无规则=人工/Mode B 品属正常，静默）
+    if (res?.card_sync?.ok) {
+      ElMessage.success(`发货文案已同步引擎卡 #${(res.card_sync.card_ids || []).join(',')}`);
+    } else if (res?.card_sync?.reason && String(res.card_sync.reason).indexOf('无引擎规则') === -1) {
+      ElMessage.warning(`引擎卡未同步：${res.card_sync.reason}`);
+    }
     visible.value = false;
     emit('saved');
   } finally { saving.value = false; }

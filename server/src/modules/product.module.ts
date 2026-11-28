@@ -11,6 +11,7 @@ import {
 import { CATEGORY_TREE, categoryProperties } from '../database/categories';
 import { LogService, LogModule } from './log.service';
 import { SOURCE_TYPES } from './compliance.module';
+import { PanModule, PanService } from './pan.module';
 
 const DISK_TYPES: Record<number, string> = { 1: '夸克网盘', 2: '百度网盘', 3: '阿里云盘', 4: '天翼云盘', 5: '迅雷云盘' };
 export { DISK_TYPES };
@@ -23,6 +24,7 @@ export class ProductService {
     @InjectRepository(GrouponOrder) private grouponRepo: Repository<GrouponOrder>,
     @InjectRepository(Shop) private shopRepo: Repository<Shop>,
     private logs: LogService,
+    private pan: PanService,
   ) {}
 
   /** 页签统计：1出售中 2已下架 4已售罄 5已配置发货 6未配置发货 7定时上架 */
@@ -94,7 +96,7 @@ export class ProductService {
         freight: p.freight,
         postage: p.postage,
         is_virtual: p.isVirtual,
-        exposureNum: p.exposure, browseCount: p.browse, wantNum: p.wantNum,
+        ...this.trafficStats(p),
         itemStatus: p.itemStatus, is_show: p.isShow,
         groupon_price: p.grouponPrice,
       publish_time: p.publishTime || null,
@@ -120,6 +122,16 @@ export class ProductService {
     return { product: this.toDetail(p), delivery_config: cfg ? this.cfgOut(cfg) : null };
   }
 
+  private trafficStats(p: Product) {
+    return {
+      exposureNum: null, // 没有经验证的真实曝光来源，历史近似值不展示。
+      browseCount: p.browseCollectedAt ? p.browse : null,
+      wantNum: p.wantCollectedAt ? p.wantNum : null,
+      browseCollectedAt: p.browseCollectedAt ?? null,
+      wantCollectedAt: p.wantCollectedAt ?? null,
+    };
+  }
+
   private toDetail(p: Product) {
     return {
       goods_id: p.goodsId, nick_id: p.nickId, picUrl: p.picUrl, slider_image: p.sliderImage || [],
@@ -127,7 +139,7 @@ export class ProductService {
       price: p.price, activityPriceOrDiscount: p.activityPrice, fansPriceMinString: p.fansPriceMin,
       quan: p.quan, freight: p.freight, postage: p.postage,
       is_virtual: p.isVirtual, virtual_type: p.virtualType,
-      exposureNum: p.exposure, browseCount: p.browse, wantNum: p.wantNum,
+      ...this.trafficStats(p),
       itemStatus: p.itemStatus, is_show: p.isShow, groupon_price: p.grouponPrice,
       polishing_open: !!p.polishingOpen, polishing_time: p.polishingTime,
       dsfabu_open: p.dsfabuOpen, dsfabu_time: p.dsfabuTime,
@@ -238,6 +250,47 @@ export class ProductService {
     try { return JSON.parse(v); } catch { return dft; }
   }
 
+  /** 发货文案同步到引擎卡（Mode A 真实发货内容 = 引擎卡，非本表 wpTxt）。
+   *  保存发货配置时自动调用：查该商品规则 → send_card card_id → PUT 全量卡。
+   *  引擎 PUT /api/v1/cards/{id} 是全量语义（必须带 name+type），文本一字不改跟随预设（含用户手动保留的百度链）。 */
+  private async syncEngineCardText(goodsId: string, wpTxt: string) {
+    const text = String(wpTxt || '').trim();
+    if (!text) return { ok: false, reason: '发货文案为空，跳过同步' };
+    // 拉规则（分页，引擎 page_size=100；空/非数组回包视为无效）
+    const rules: any[] = [];
+    let page = 1, totalPages = 1;
+    do {
+      const r: any = await this.pan.callXy('get', `/api/yd/automation-rules?page=${page}&page_size=100`, undefined, 30_000);
+      const list = r?.rules || r?.data || (Array.isArray(r) ? r : []);
+      if (!Array.isArray(list) || !list.length) break;
+      rules.push(...list);
+      totalPages = Number(r?.total_pages || 1) || 1;
+      page += 1;
+    } while (page <= totalPages && rules.length < 500);
+    const cardIds = new Set<number>();
+    for (const ru of rules) {
+      if (String(ru?.item_id || '') !== String(goodsId)) continue;
+      for (const a of (ru.actions || [])) {
+        if (a?.action_type === 'send_card' && a?.card_id) cardIds.add(Number(a.card_id));
+      }
+    }
+    if (!cardIds.size) return { ok: false, reason: '该商品无引擎规则（人工/Mode B/未上架）' };
+    // 拉卡全量字段
+    const cardsRaw: any = await this.pan.callXy('get', '/api/yd/cards?page_size=500', undefined, 20_000);
+    const cards = Array.isArray(cardsRaw) ? cardsRaw : (cardsRaw?.cards || cardsRaw?.data || []);
+    const byId = new Map<number, any>();
+    for (const c of (Array.isArray(cards) ? cards : [])) byId.set(Number(c?.id), c);
+    const done: number[] = [];
+    for (const cid of cardIds) {
+      const card = byId.get(cid);
+      if (!card) continue; // 卡已不存在 → 跳过
+      await this.pan.callXy('put', `/api/yd/cards/${cid}`, { ...card, text_content: String(wpTxt || '') }, 20_000);
+      done.push(cid);
+    }
+    if (!done.length) return { ok: false, reason: `规则卡 ${[...cardIds].join(',')} 在引擎中不存在` };
+    return { ok: true, card_ids: done };
+  }
+
   async saveDelivery(body: any) {
     const goodsId = String(body.goods_id || '');
     const p = await this.productRepo.findOne({ where: { goodsId } });
@@ -279,8 +332,16 @@ export class ProductService {
     if (body.pan_fid !== undefined) cfg.panFid = String(body.pan_fid || '');
     if (body.share_url !== undefined) cfg.shareUrl = String(body.share_url || '');
     await this.cfgRepo.save(cfg);
-    await this.logs.add('商品', `保存发货配置「${p.storeName}」`, 1, `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}`);
-    return this.cfgOut(cfg);
+    // 发货文案自动同步到引擎卡（Mode A 实际发货内容）：失败不阻断保存
+    let cardSync: any;
+    try { cardSync = await this.syncEngineCardText(goodsId, cfg.wpTxt); }
+    catch (e: any) { cardSync = { ok: false, reason: String(e?.message || e).slice(0, 160) }; }
+    const syncNote = cardSync.ok
+      ? `；引擎卡已同步 #${cardSync.card_ids.join(',')}`
+      : `；引擎卡未同步：${cardSync.reason}`;
+    await this.logs.add('商品', `保存发货配置「${p.storeName}」`, 1,
+      `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}${syncNote}`);
+    return { ...this.cfgOut(cfg), card_sync: cardSync };
   }
 
   /* ---------- 免拼/小刀 ---------- */
@@ -425,6 +486,7 @@ export class ProductController {
   imports: [
     TypeOrmModule.forFeature([Product, DeliveryConfig, GrouponOrder, Shop, OperationLog]),
     LogModule,
+    PanModule,
   ],
   controllers: [ProductController],
   providers: [ProductService],
