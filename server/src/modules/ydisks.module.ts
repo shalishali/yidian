@@ -33,6 +33,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   private orderTimer: any = null;
   private itemTimer: any = null;
   private running = false;
+  private itemSync: Promise<{ synced: number }> | null = null;
 
   stats: any = {
     enabled: true,
@@ -64,7 +65,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     this.itemTimer = setInterval(() => this.syncItems().catch(() => {}), ITEM_INTERVAL);
     // 启动 8 秒后先跑一轮（避开启动峰值）
     setTimeout(() => { this.syncOrders().catch(() => {}); this.syncItems().catch(() => {}); }, 8_000);
-    console.log('[yidian] Ydisks 真实数据同步已启动（订单 10s / 商品 5min）');
+    console.log(`[yidian] Ydisks 真实数据同步已启动（订单 ${ORDER_INTERVAL / 1000}s / 商品 ${ITEM_INTERVAL / 3600_000}h）`);
   }
 
   onModuleDestroy() {
@@ -189,16 +190,17 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
      分享链接、库存 quantity、免拼价 knife_price、无货标记 nocargo。
      覆盖规则保守：发货文案只在「空或占位（不含 http 链接的短文本）」时替换，
      已在 yidian 配置过真实链接的商品绝不覆盖。 */
-  async syncShelfArchive(skipDelist = false): Promise<{ synced: number }> {
+  private async syncShelfArchive(): Promise<{ synced: number }> {
     try {
       const list: any = await this.pan.callXy('get', '/api/items?limit=0', undefined, 30_000);
-      const arr = Array.isArray(list) ? list : (list?.items || list?.data || []);
+      if (list?.error || list?.success === false) throw new Error('上架档案接口返回失败');
+      const arr = Array.isArray(list) ? list : (Array.isArray(list?.items) ? list.items : Array.isArray(list?.data) ? list.data : null);
+      if (!arr) throw new Error('上架档案响应不是商品数组');
       let n = 0;
       for (const it of arr) {
         const goodsId = String(it.item_id || '');
         if (!goodsId || goodsId.startsWith('L')) continue;
         const deliveryText = String(it.delivery_text || '');
-        const nocargo = !!it.nocargo;
         // 2026-11-19 对齐修复：档案只是「在售商品的补充信息源」，绝不新建商品——
         // 档案里 45 个引擎已不存在的旧品（已删/已卖完）曾因此混入，数量与闲鱼在售对不上。
         // 商品行的唯一来源 = 引擎在售同步（/api/yd/items）。
@@ -221,7 +223,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           const kp = Number(it.knife_price) || 0;
           p.grouponPrice = kp > 0 ? kp : null;   // 0/null = 已取消 → 清空，与手动设置null同语义
         }
-        if (nocargo && !skipDelist) { p.itemStatus = 0; p.isShow = 0; }   // xy 标记无货 → 本地档案下架（mtop 模式跳过）
+        // xy 档案只是补充信息源，nocargo 可能过期，不能据此覆盖平台在售状态。
         await this.productRepo.save(p);
 
         let cfg = await this.cfgRepo.findOne({ where: { goodsId } });
@@ -337,42 +339,41 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
            Ydisks 引擎 /items 实测漏拉 41%（166/264，缺 108 个；引擎为编译产物无法修复），
            易店（同款通路）确认闲鱼真实在售 264。需 mtop 扫码登录。
      回退：引擎 /api/yd/items（mtop 未登录/失败时），item_source 标注数据不完整。 */
-  private async mtopItems(): Promise<any[]> {
-    const d: any = await this.pan.callXy('get', '/api/mtop/items', undefined, 130_000).catch(() => null);
-    if (d && Array.isArray(d.items) && d.items.length) return d.items;
-    if (d && d.error) this.stats.item_source_note = `mtop: ${String(d.error).slice(0, 60)}`;
-    return [];
+  syncItems(): Promise<{ synced: number }> {
+    // 手动与定时同步共享同一轮，避免交错写入。
+    if (!this.itemSync) {
+      this.itemSync = this.syncItemsOnce().finally(() => { this.itemSync = null; });
+    }
+    return this.itemSync;
   }
 
-  async syncItems(): Promise<{ synced: number }> {
+  private async syncItemsOnce(): Promise<{ synced: number }> {
     try {
-      let list: any[] = await this.mtopItems();
-      this.stats.item_source = list.length ? 'mtop全量' : '引擎(不完整)';
-      if (!list.length) {
-        const d: any = await this.pan.callXy('get', '/api/yd/items');
-        list = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : []);
+      const snapshot: any = await this.pan.callXy('get', '/api/mtop/items', undefined, 130_000).catch(() => null);
+      const items = Array.isArray(snapshot?.items) && !snapshot.error && snapshot.success !== false ? snapshot.items : [];
+      const validMtopItems = items.filter((it: any) => /^\d{8,}$/.test(String(it?.item_id ?? it?.itemId ?? '')));
+      // count 是本次回包数，不是平台总数；当前来源没有可验证的全量证明。
+      const hasMtopItems = validMtopItems.length > 0;
+      this.stats.item_source = hasMtopItems ? 'mtop(未确认完整)' : '引擎(不完整)';
+      this.stats.item_source_note = hasMtopItems ? '未确认全量，仅更新返回的商品，不按缺失项下架'
+        : (snapshot?.error ? `mtop: ${String(snapshot.error).slice(0, 60)}` : 'mtop 未返回可用商品名单');
+      let list: any[];
+      if (hasMtopItems) {
+        list = validMtopItems;
       } else {
-        // mtop 全量模式：不在闲鱼在售名单的旧档案标下架（引擎残留的已删/仓库商品）
-        // 审查修复(P1): L 前缀本地商品不参与此判定——闲鱼名单永远不含本地商品，
-        // 曾致新建本地商品每轮同步被静默下架。
-        const live = new Set(list.map((x: any) => String(x.item_id || x.itemId || '')));
-        const stale = await this.productRepo.createQueryBuilder('p')
-          .where('p.itemStatus = 1 AND p.goodsId NOT IN (:...ids)', { ids: [...live] })
-          .andWhere("p.goodsId NOT LIKE 'L%'")
-          .getMany();
-        for (const p2 of stale) { p2.itemStatus = 0; p2.isShow = 0; await this.productRepo.save(p2); }
-        if (stale.length) {
-          await this.logs.add('系统', `⏰ mtop 全量同步：${stale.length} 个旧商品标下架（不在闲鱼在售名单）`, 1);
-        }
+        const d: any = await this.pan.callXy('get', '/api/yd/items');
+        const rows = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : null);
+        if (!rows || d?.success === false || d?.error) throw new Error('引擎商品接口返回无效数据');
+        list = rows;
       }
       let n = 0;
       for (const it of list) {
-        const goodsId = String(it.item_id || '');
-        if (!goodsId || goodsId.startsWith('L')) continue; // 本地商品不碰
+        const goodsId = String(it?.item_id ?? it?.itemId ?? '');
+        if (!/^\d{8,}$/.test(goodsId)) continue; // 只同步有效的平台 ID
         const price = parseFloat(String(it.item_price ?? it.price ?? '0').replace(/[^\d.]/g, '')) || 0;
         const image = String(it.item_image || it.image || '');
-        let p = await this.productRepo.findOne({ where: { goodsId } });
-        if (!p) p = this.productRepo.create({ goodsId, nickId: String(it.cookie_id || 'ydisks') });
+        const existing = await this.productRepo.findOne({ where: { goodsId } });
+        const p = existing ?? this.productRepo.create({ goodsId, nickId: String(it.cookie_id || 'ydisks') });
         p.storeName = String(it.item_title || it.title || p.storeName || goodsId);
         p.nickId = String(it.cookie_id || p.nickId || 'ydisks');
         if (image) {
@@ -381,9 +382,11 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           if (!p.sliderImage?.length) p.sliderImage = [image];
         }
         if (price > 0) p.price = price;
-        p.itemStatus = 1; p.isShow = 1; p.isVirtual = 1;
+        // 引擎目录可能过期：回退时不把已下架商品重新标为在售。
+        if (hasMtopItems || !existing) { p.itemStatus = 1; p.isShow = 1; }
+        p.isVirtual = 1;
         // 新商品默认开自动擦亮（轮换 3 个时段防风控）
-        if (!p.polishingOpen) {
+        if (!existing) {
           const slots = ['06:00', '07:30', '09:00'];
           p.polishingOpen = 1;
           p.polishingTime = slots[Math.abs(goodsId.split('').reduce((a, c) => a + c.charCodeAt(0), 0)) % 3];
@@ -401,27 +404,53 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         n++;
       }
       // 引擎在售同步后跑 xy 上架档案收尾（真实发货文案/库存/免拼价）。
-      // nocargo 下架仅在引擎模式生效——mtop 全量模式下闲鱼权威说在售就是在售（264），
-      // xy 档案的 nocargo 只是"可能在 App 侧售罄"的猜测标记，不能覆盖闲鱼真实状态
-      if (this.stats.item_source !== 'mtop全量') {
-        await this.syncShelfArchive().catch(() => {});
-      } else {
-        await this.syncShelfArchive(true).catch(() => {});   // skipDelist: 只更新文案/库存/免拼价
-      }
+      // xy 档案是补充信息源，不是可靠的在售名单；不允许根据 nocargo 下架。
+      await this.syncShelfArchive();
       // dmap 发货映射同步
       await this.syncDeliveryMap().catch(() => {});
       // 同步 Ydisks 自动发货规则覆盖标记：无规则的真实商品实际无人发货（两边引擎都不管），
       // 必须在列表页显式警示，避免"标着托管却漏发"
       try {
-        const rules: any = await this.pan.callXy('get', '/api/yd/automation-rules');
-        const rlist = rules?.rules || rules?.data || (Array.isArray(rules) ? rules : []);
-        const ruled = rlist.map((x: any) => String(x.item_id || '')).filter(Boolean);
-        if (ruled.length) {
-          // 注意：repo.update({}) 空 criteria 会被 TypeORM 拒绝——必须用 QueryBuilder 显式全表
-          await this.productRepo.createQueryBuilder().update(Product).set({ ydisksRule: 0 }).execute();
-          await this.productRepo.createQueryBuilder().update(Product)
-            .set({ ydisksRule: 1 }).where('goodsId IN (:...ids)', { ids: ruled }).execute();
+        const first: any = await this.pan.callXy('get', '/api/yd/automation-rules?page=1&page_size=100', undefined, 30_000);
+        const firstRows = Array.isArray(first?.data) ? first.data : Array.isArray(first?.rules) ? first.rules : Array.isArray(first) ? first : null;
+        if (!firstRows || first?.success === false || first?.error) throw new Error('规则 API 响应无效，保留原标记');
+        const legacy = Array.isArray(first);
+        const total = legacy ? firstRows.length : first.total;
+        const totalPages = legacy ? 1 : first.total_pages;
+        const expectedPages = Math.ceil(total / 100);
+        if (!Number.isInteger(total) || total < 0 || total > 10_000 || !Number.isInteger(totalPages)
+          || (!legacy && (first.success !== true || first.page !== 1 || first.page_size !== 100
+            || (totalPages !== expectedPages && !(total === 0 && totalPages === 1))
+            || firstRows.length !== Math.min(total, 100)))) throw new Error('规则分页信息无效，保留原标记');
+        const allRules = [...firstRows];
+        for (let page = 2; page <= totalPages; page++) {
+          const next: any = await this.pan.callXy('get', `/api/yd/automation-rules?page=${page}&page_size=100`, undefined, 30_000);
+          if (!Array.isArray(next?.data) || next.success !== true || next.error || next.page !== page
+            || next.page_size !== 100 || next.total !== total || next.total_pages !== totalPages
+            || next.data.length !== Math.min(100, total - (page - 1) * 100)) {
+            throw new Error(`规则第 ${page} 页无效，保留原标记`);
+          }
+          allRules.push(...next.data);
         }
+        if (!legacy && (allRules.some(x => !Number.isSafeInteger(x?.id) || x.id <= 0)
+          || new Set(allRules.map(x => x.id)).size !== total)) throw new Error('规则 ID 缺失或重复，保留原标记');
+        if (allRules.some(x => typeof x?.enabled !== 'boolean' || typeof x.trigger_type !== 'string'
+          || (x.enabled && x.trigger_type === 'order_paid' && (!Array.isArray(x.actions)
+            || x.actions.some((a: any) => typeof a?.enabled !== 'boolean' || typeof a.action_type !== 'string'))))) {
+          throw new Error('规则字段无效，保留原标记');
+        }
+        const ruled = [...new Set(allRules
+          .filter((x: any) => x?.enabled === true && x.trigger_type === 'order_paid')
+          .filter((x: any) => Array.isArray(x.actions) && x.actions.some((a: any) => a?.enabled === true && a.action_type === 'send_card' && Number(a.card_id) > 0))
+          .map((x: any) => String(x.item_id || '')).filter(Boolean))];
+        // 规则集合原子替换, 避免清零后失败留下半同步状态。
+        await this.productRepo.manager.transaction(async (tx) => {
+          await tx.createQueryBuilder().update(Product).set({ ydisksRule: 0 }).execute();
+          if (ruled.length) {
+            await tx.createQueryBuilder().update(Product).set({ ydisksRule: 1 })
+              .where('goodsId IN (:...ids)', { ids: ruled }).execute();
+          }
+        });
       } catch (e: any) {
         await this.logs.add('系统', `Ydisks 规则覆盖标记同步失败：${String(e?.message || e).slice(0, 80)}`, 0);
       }
@@ -438,7 +467,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   async syncDeliveryMap(): Promise<number> {
     try {
       const dmap: any = await this.pan.callXy('get', '/api/delivery/map', undefined, 20_000);
-      if (!dmap || typeof dmap !== 'object') return 0;
+      if (!dmap || typeof dmap !== 'object' || Array.isArray(dmap) || dmap.error || dmap.success === false) return 0;
       let n = 0;
       for (const [itemId, info] of Object.entries(dmap)) {
         const gid = String(itemId);

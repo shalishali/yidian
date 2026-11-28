@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "ts-node src/main.ts",
     "build": "tsc",
+    "test": "pnpm build && node --test test/*.test.cjs",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit"
   },

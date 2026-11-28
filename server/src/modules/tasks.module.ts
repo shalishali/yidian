@@ -48,7 +48,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       pending_close: { count: 0, last_at: null, note: '全局待付款超时关单(auto_close_pending)' },
       stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
-      browse_stats: { count: 0, last_at: null, note: '每小时 mtop pc.detail 拉取曝光/浏览/想要' },
+      browse_stats: { count: 0, last_at: null, last_error: null, note: '通过 mtop 拉取浏览和想要；曝光为近似值' },
     },
   };
 
@@ -103,6 +103,9 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
         this.browseStats().catch(() => {});
       }
       this.stats.last_tick = new Date().toISOString();
+    } catch (e: any) {
+      this.stats.last_error = String(e?.message || e).slice(0, 160);
+      console.error('[tasks] tick failed', this.stats.last_error);
     } finally {
       this.running = false;
     }
@@ -400,42 +403,54 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     try {
       // mtop 未登录直接跳过(不计入 lastBrowseRun, 5min 后再探测)
       let st: any = null;
-      try { st = await this.panRef.callXy('get', '/api/mtop/status', undefined, 15_000); } catch { return; }
-      if (!st || st.loggedIn !== true) return;
-      this.lastBrowseRun = this.tickCount;
+      const status = this.stats.tasks.browse_stats;
+      try { st = await this.panRef.callXy('get', '/api/mtop/status', undefined, 15_000); }
+      catch { status.last_error = '无法检查 mtop 登录状态'; return; }
+      if (st?.loggedIn !== true) {
+        status.last_error = st?.loggedIn === false ? 'mtop 未登录，保留上次数据' : 'mtop 登录状态未知';
+        return;
+      }
 
       const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
       const ids = rows.map((r) => String(r.goodsId)).filter((id) => /^\d{8,}$/.test(id));
       if (!ids.length) return;
 
+      this.lastBrowseRun = this.tickCount; // 节流按尝试计，成功时间单独记录。
       const CHUNK = 50;
       let updated = 0;
+      let failed = false;
       for (let i = 0; i < ids.length; i += CHUNK) {
         const chunk = ids.slice(i, i + CHUNK);
         let r: any = null;
         try {
           r = await this.panRef.callXy('post', '/api/mtop/pagejob', { items: chunk }, 300_000);
-        } catch { break; }
-        const stats: any[] = (r && Array.isArray(r.stats)) ? r.stats : [];
-        if (r && r.login === false) break; // 会话中途掉了, 等下一轮
-        for (const s of stats) {
-          const gid = String(s.id || '');
-          const want = Number(s.want), view = Number(s.view), browse = Number(s.browse);
-          if (!/^\d{8,}$/.test(gid)) continue;
-          if (!Number.isFinite(view) && !Number.isFinite(browse) && !Number.isFinite(want)) continue;
-          await this.productRepo.update(gid, {
-            exposure: Number.isFinite(view) ? view : 0,
-            browse: Number.isFinite(browse) ? browse : 0,
-            wantNum: Number.isFinite(want) ? want : 0,
-          });
-          updated++;
+        } catch { failed = true; break; }
+        if (r?.login !== true || !Array.isArray(r.stats)) { failed = true; break; }
+        const pending = new Set(chunk);
+        for (const s of r.stats) {
+          const gid = String(s?.id ?? '');
+          if (!pending.has(gid)) continue;
+          const patch: Partial<Pick<Product, 'exposure' | 'browse' | 'wantNum'>> = {};
+          for (const [key, raw] of [['exposure', s.view], ['browse', s.browse], ['wantNum', s.want]] as const) {
+            if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
+            const value = Number(raw);
+            if (Number.isSafeInteger(value) && value >= 0) patch[key] = value;
+          }
+          const fields = Object.keys(patch).length;
+          if (!fields) continue;
+          pending.delete(gid);
+          const result = await this.productRepo.update({ goodsId: gid, itemStatus: 1 }, patch);
+          if (result.affected) updated++;
+          if (fields < 3 || !result.affected) failed = true;
         }
+        if (pending.size || r.errors?.length) failed = true;
       }
-      this.stats.tasks.browse_stats.count += updated;
-      this.stats.tasks.browse_stats.last_at = new Date().toISOString();
+      status.count += updated;
+      status.last_error = failed || !updated ? `数据缺失或拉取失败：${updated}/${ids.length} 件已更新` : null;
+      if (updated > 0) status.last_at = new Date().toISOString();
       if (updated > 0) {
-        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, 1,
-          `mtop 通道 pc.detail 批量拉取, 全量 ${ids.length} 件在售。`);
+        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, failed ? 0 : 1,
+          `mtop 通道 pc.detail 批量拉取, 全量 ${ids.length} 件在售；${status.last_error || '完成'}`);
       }
     } finally {
       this.browseRunning = false;

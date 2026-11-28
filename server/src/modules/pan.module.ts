@@ -32,7 +32,7 @@ const DEFAULT_BASE = 'http://127.0.0.1:59190';
 @Injectable()
 export class PanService {
   private http: AxiosInstance;
-  private sessionCookie = '';
+  private session: { baseUrl: string; password: string; cookie: Promise<string> } | null = null;
 
   constructor(
     @InjectRepository(BasicConfig) private basicRepo: Repository<BasicConfig>,
@@ -62,11 +62,20 @@ export class PanService {
 
   async saveConf(body: any) {
     const cur = await this.fullConf();
+    const baseUrl = String(body.base_url ?? cur.base_url).trim().replace(/\/$/, '');
+    let expireDays = cur.expire_days;
+    if (body.expire_days !== undefined) {
+      expireDays = Number(body.expire_days);
+      if (!Number.isFinite(expireDays) || !Number.isInteger(expireDays) || expireDays < 0 || expireDays > 365) {
+        throw new HttpException('分享有效期必须为 0–365 天的整数', HttpStatus.BAD_REQUEST);
+      }
+    }
+    if (!/^https?:\/\//i.test(baseUrl)) throw new HttpException('连接地址必须是 http(s) URL', HttpStatus.BAD_REQUEST);
     const merged = {
-      base_url: String(body.base_url ?? cur.base_url),
+      base_url: baseUrl,
       // 密码打码值（******）回传时不覆盖真实密码
       password: body.password === undefined || body.password === '******' ? cur.password : String(body.password),
-      expire_days: body.expire_days !== undefined ? Number(body.expire_days) : cur.expire_days,
+      expire_days: expireDays,
       passcode: body.passcode !== undefined ? String(body.passcode) : cur.passcode,
     };
     await this.basicRepo.save(this.basicRepo.create({ key: 'pan_connector', value: JSON.stringify(merged) }));
@@ -78,13 +87,22 @@ export class PanService {
     return { base_url: c.base_url, password: c.password ? '******' : '', expire_days: c.expire_days, passcode: c.passcode };
   }
 
-  /** 密码模式登录换 cookie（本地免密时跳过） */
-  private async ensureSession(baseUrl: string, password: string) {
-    if (!password || this.sessionCookie) return;
-    const r = await this.http.post(`${baseUrl}/api/login`, { password }, { timeout: 5000 });
-    const setCookie: string[] = (r.headers as any)['set-cookie'] || [];
-    const hit = setCookie.find((s) => s.startsWith('xy_session='));
-    if (hit) this.sessionCookie = hit.split(';')[0];
+  /** 按连接配置缓存会话；配置变化时重新登录，避免旧 cookie 发往新地址。 */
+  private ensureSession(baseUrl: string, password: string): Promise<string> {
+    if (!password) { this.session = null; return Promise.resolve(''); }
+    if (this.session && (this.session.baseUrl !== baseUrl || this.session.password !== password)) this.session = null;
+    if (this.session) return this.session.cookie;
+    const cookie = this.http.post(`${baseUrl}/api/login`, { password }, { timeout: 5000 }).then(r => {
+      const cookies = r.headers['set-cookie'] || [];
+      const value = cookies.find(s => s.startsWith('xy_session='))?.split(';')[0] || '';
+      if (!value && this.session?.cookie === cookie) this.session = null;
+      return value;
+    }).catch(error => {
+      if (this.session?.cookie === cookie) this.session = null;
+      throw error;
+    });
+    this.session = { baseUrl, password, cookie };
+    return cookie;
   }
 
   /** 公共入口：供 ydisks 同步等模块复用（走同一 xy 会话/密码/重登逻辑） */
@@ -96,8 +114,8 @@ export class PanService {
   async callXyRaw(path: string, timeout = 10_000): Promise<Buffer> {
     const { baseUrl, password } = await this.conf();
     try {
-      await this.ensureSession(baseUrl, password);
-      const headers = this.sessionCookie ? { Cookie: this.sessionCookie } : {};
+      const cookie = await this.ensureSession(baseUrl, password);
+      const headers = cookie ? { Cookie: cookie } : {};
       const r = await this.http.get(`${baseUrl}${path}`, { headers, timeout, responseType: 'arraybuffer' });
       return Buffer.from(r.data);
     } catch (e: any) {
@@ -107,27 +125,24 @@ export class PanService {
 
   private async call(method: 'get' | 'post' | 'delete' | 'put', path: string, data?: any, timeout = 10_000) {
     const { baseUrl, password } = await this.conf();
+    const request = (cookie: string) => this.http.request({ method, url: `${baseUrl}${path}`,
+      data, headers: cookie ? { Cookie: cookie } : {}, timeout });
+    const original = this.ensureSession(baseUrl, password);
+    let cookie = '';
     try {
-      await this.ensureSession(baseUrl, password);
-      const headers = this.sessionCookie ? { Cookie: this.sessionCookie } : {};
-      let r: any;
-        r = await this.http.request({ method, url: `${baseUrl}${path}`, data, headers, timeout });
-      return r.data;
+      cookie = await original;
+      return (await request(cookie)).data;
     } catch (e: any) {
-      const status = e?.response?.status;
-      if (status === 401 && this.sessionCookie) {
-        // session 过期 → 重登一次
-        this.sessionCookie = '';
-        try {
-          await this.ensureSession(baseUrl, password);
-          const headers2 = this.sessionCookie ? { Cookie: this.sessionCookie } : {};
-          const r2 = await this.http.request({ method, url: `${baseUrl}${path}`, data, headers: headers2, timeout });
-          return r2.data;
-        } catch (e2: any) {
-          throw this.wrapErr(e2);
-        }
+      if (e?.response?.status !== 401 || !cookie) throw this.wrapErr(e);
+      // 只失效实际被拒绝的会话；并发 401 不清除已经刷新的会话。
+      try {
+        const current = await this.conf();
+        if (current.baseUrl !== baseUrl || current.password !== password) throw e;
+        if (this.session?.cookie === original) this.session = null;
+        return (await request(await this.ensureSession(baseUrl, password))).data;
+      } catch (retryError: any) {
+        throw this.wrapErr(retryError);
       }
-      throw this.wrapErr(e);
     }
   }
 
@@ -301,26 +316,29 @@ export class PanController {
 
   @Post('publish/interval')
   async setInterval(@Body() b: any) {
-    // xy 没有单独改 batch 的端点——直接更新 config
-    const cfg: any = await this.svc.callXy('get', '/api/config', undefined, 15_000).catch(() => null);
-    if (!cfg) return { ok: false, reason: 'xy 配置读取失败' };
-    const lo = Math.max(30, Number(b.min) || 1500);
-    const hi = Math.max(lo, Number(b.max) || 2400);
-    cfg.batch = {
-      ...(cfg.batch || {}),
+    const finite = (value: unknown, fallback: number) => {
+      if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return fallback;
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+    };
+    const lo = Math.min(86_400, Math.max(30, finite(b?.min, 1500)));
+    const hi = Math.min(86_400, Math.max(lo, finite(b?.max, 2400)));
+    // XY 在锁内合并配置；只发节奏字段，不把并发更新的词库写回旧值。
+    const batch = {
       interval_min: lo,
       interval_max: hi,
-      // 发布窗口与每日上限：xy 侧批量循环当前未读这三个键，待上生产时接入强制执行（P0.1 xy 部分）
-      window_start: Math.min(23, Math.max(0, Number(b.window_start) ?? 9)),
-      window_end: Math.min(24, Math.max(1, Number(b.window_end) ?? 23)),
-      daily_cap: Math.min(500, Math.max(0, Number(b.daily_cap) ?? 30)),
+      window_start: Math.min(23, Math.max(0, finite(b?.window_start, 9))),
+      window_end: Math.min(24, Math.max(1, finite(b?.window_end, 23))),
+      daily_cap: Math.min(500, Math.max(0, finite(b?.daily_cap, 30))),
     };
-    const r = await this.svc.callXy('post', '/api/config', cfg, 15_000).catch(() => null);
+    const r = await this.svc.callXy('post', '/api/config', { batch }, 15_000).catch(() => null);
+    if (r?.ok !== true) return { ok: false, reason: 'xy 配置保存失败' };
+    const saved = r.batch ?? batch;
     return {
-      ok: !!r,
-      min: cfg.batch.interval_min, max: cfg.batch.interval_max,
-      window_start: cfg.batch.window_start, window_end: cfg.batch.window_end,
-      daily_cap: cfg.batch.daily_cap,
+      ok: true,
+      min: saved.interval_min, max: saved.interval_max,
+      window_start: saved.window_start, window_end: saved.window_end,
+      daily_cap: saved.daily_cap,
     };
   }
 
