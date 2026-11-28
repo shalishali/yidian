@@ -54,8 +54,9 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
 
   /* 曝光/浏览统计(mtop 通道专用) */
   private browseRunning = false;      // 进行中防重入
-  private browseIntervalTicks = Number(process.env.BROWSE_INTERVAL_TICKS || 120); // 默认 120 轮 = 1 小时
-  private browseFirstTick = Number(process.env.BROWSE_FIRST_TICK || 10);          // 启动后 ~5min 先跑一次
+  private browseIntervalTicks = Number(process.env.BROWSE_INTERVAL_TICKS || 60); // 真实拉取间隔: 默认 60 轮 = 30 分钟
+  private browseFirstTick = Number(process.env.BROWSE_FIRST_TICK || 10);          // 首次探测: 启动后 ~5min
+  private lastBrowseRun = -1000;      // 上次"真实拉取"的 tick(未登录空转不计), 初值负数让首轮探测即可能触发
 
   constructor(
     @InjectRepository(Product) private productRepo: Repository<Product>,
@@ -95,8 +96,10 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       await this.tokenKeepalive();
       await this.stuckOrderAlarm();
       if (this.tickCount % this.ruleCheckTicks === 0) await this.ruleDropAlarm();
-      if (this.tickCount === this.browseFirstTick
-        || (this.tickCount > this.browseFirstTick && (this.tickCount - this.browseFirstTick) % this.browseIntervalTicks === 0)) {
+      // 曝光统计: 每 5min 探测一次(未登录=15s空转), 登录后立刻真实拉取, 之后 ≥30min 一轮
+      if (this.tickCount >= this.browseFirstTick
+        && (this.tickCount - this.browseFirstTick) % 10 === 0
+        && this.tickCount - this.lastBrowseRun >= this.browseIntervalTicks) {
         this.browseStats().catch(() => {});
       }
       this.stats.last_tick = new Date().toISOString();
@@ -395,10 +398,11 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     if (this.browseRunning) return;
     this.browseRunning = true;
     try {
-      // mtop 未登录直接跳过(不告警——登录有专门的码/状态展示)
+      // mtop 未登录直接跳过(不计入 lastBrowseRun, 5min 后再探测)
       let st: any = null;
       try { st = await this.panRef.callXy('get', '/api/mtop/status', undefined, 15_000); } catch { return; }
       if (!st || st.loggedIn !== true) return;
+      this.lastBrowseRun = this.tickCount;
 
       const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
       const ids = rows.map((r) => String(r.goodsId)).filter((id) => /^\d{8,}$/.test(id));
