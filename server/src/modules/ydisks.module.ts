@@ -162,8 +162,10 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           }
         }
       }
-      // mtop 补全买家昵称（引擎只回 buyer_id，merchant.sold.get 才有 userNick）
-      await this.enrichBuyerNicks().catch(() => {});
+      // 昵称补全是低优先级慢 IO，不阻塞订单轮询；本轮先完成订单入库/发货。
+      void this.enrichBuyerNicks().catch((e: any) => {
+        this.stats.last_error = `昵称补全: ${String(e?.message || e).slice(0, 100)}`;
+      });
       this.stats.last_order_sync = new Date().toISOString();
       this.stats.orders_synced = synced;
       this.stats.new_orders_total += fresh;
