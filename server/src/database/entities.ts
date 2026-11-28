@@ -86,11 +86,15 @@ export class Product {
   @Column({ type: 'text', nullable: true })
   sourceType: string | null;
   @Column({ type: 'integer', default: 0 })
-  exposure: number;                  // 曝光
+  exposure: number;                  // 旧统计口径，不作为真实曝光展示
   @Column({ type: 'integer', default: 0 })
-  browse: number;                    // 浏览
+  browse: number;
   @Column({ type: 'integer', default: 0 })
-  wantNum: number;                   // 想要
+  wantNum: number;
+  @Column({ type: 'text', nullable: true })
+  browseCollectedAt: string | null;
+  @Column({ type: 'text', nullable: true })
+  wantCollectedAt: string | null;
   @Column({ type: 'integer', default: 1 })
   itemStatus: number;                // 闲鱼侧状态 1出售中 0已下架
   @Column({ type: 'integer', default: 1 })

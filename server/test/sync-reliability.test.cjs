@@ -3,6 +3,21 @@ const test = require('node:test');
 process.env.YIDIAN_JWT_SECRET = 'local-regression-test-only';
 const { YdisksService } = require('../dist/modules/ydisks.module');
 const { SchedulerService } = require('../dist/modules/tasks.module');
+const { ProductService } = require('../dist/modules/product.module');
+
+test('product display hides legacy metrics and preserves a collected zero', () => {
+  const service = new ProductService();
+  const row = { exposure: 950, browse: 110, wantNum: 7 };
+  assert.deepEqual(service.trafficStats(row), {
+    exposureNum: null, browseCount: null, wantNum: null,
+    browseCollectedAt: null, wantCollectedAt: null,
+  });
+  const stamp = '2026-11-28T18:00:00.000Z';
+  assert.deepEqual(service.trafficStats({ ...row, browse: 0, browseCollectedAt: stamp }), {
+    exposureNum: null, browseCount: 0, wantNum: null,
+    browseCollectedAt: stamp, wantCollectedAt: null,
+  });
+});
 
 function itemFixture(snapshot, rules, engineRows = []) {
   const calls = [];
@@ -112,15 +127,53 @@ function browseFixture(response, loggedIn = true) {
 
 test('partial statistics preserve missing values, accept zero, and ignore unrequested IDs', async () => {
   const { service, writes, status } = browseFixture({ login: true, stats: [
-    { id: '10000001', view: null, browse: '0', want: '' },
+    { id: '10000001', view: 900, browse: '0', want: '' },
     { id: '10000002', view: -1, browse: false, want: 'bad' },
     { id: '10000003', view: 900 },
   ] });
   await service.browseStats();
-  assert.deepEqual(writes, [[{ goodsId: '10000001', itemStatus: 1 }, { browse: 0 }]]);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0][0], { goodsId: '10000001', itemStatus: 1 });
+  assert.equal(writes[0][1].browse, 0);
+  assert.match(writes[0][1].browseCollectedAt, /^\d{4}-\d\d-\d\dT/);
+  assert.equal('wantNum' in writes[0][1], false);
+  assert.equal('exposure' in writes[0][1], false);
   assert.equal(status.count, 1);
   assert.ok(status.last_at);
   assert.match(status.last_error, /1\/2/);
+});
+
+test('validation and a batch with no valid metrics stop further batch requests', async () => {
+  const ids = Array.from({ length: 51 }, (_, i) => ({ goodsId: String(10000001 + i) }));
+  for (const validation of [true, false]) {
+    let requests = 0;
+    const response = validation ? {
+      login: true,
+      stats: [{ id: ids[0].goodsId, want: 0 }],
+      errors: [`${ids[1].goodsId}:detail:FAIL_SYS_USER_VALIDATE`],
+    } : {
+      login: true,
+      stats: [{ id: ids[0].goodsId, browse: null, want: null }],
+    };
+    const { service, status, writes } = browseFixture(response);
+    service.productRepo.find = async () => ids;
+    const callXy = service.panRef.callXy;
+    service.panRef.callXy = (...args) => {
+      if (args[1].endsWith('/pagejob')) requests++;
+      return callXy(...args);
+    };
+    await service.browseStats();
+    assert.equal(requests, 1);
+    assert.equal(writes.length, validation ? 1 : 0);
+    assert.match(status.last_error, validation ? /要求完成验证/ : /未返回有效/);
+    if (validation) {
+      assert.equal(writes[0][1].wantNum, 0);
+      assert.ok(writes[0][1].wantCollectedAt);
+      assert.equal('browseCollectedAt' in writes[0][1], false);
+    } else {
+      assert.equal(status.last_at, null);
+    }
+  }
 });
 
 test('empty batches and logged-out runs do not advance last successful update', async () => {

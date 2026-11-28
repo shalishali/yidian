@@ -48,7 +48,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       pending_close: { count: 0, last_at: null, note: '全局待付款超时关单(auto_close_pending)' },
       stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
-      browse_stats: { count: 0, last_at: null, last_error: null, note: '通过 mtop 拉取浏览和想要；曝光为近似值' },
+      browse_stats: { count: 0, last_at: null, last_error: null, note: '通过 mtop 采集浏览和想要；不采集曝光' },
     },
   };
 
@@ -392,11 +392,8 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /* 8. 曝光/浏览/想要统计：agent 页面内批量调 mtop.taobao.idle.pc.detail 提取数字,
-   *    写入 product.exposure/browse/wantNum。mtop 登录后自动生效。
-   *    字段映射(闲鱼详情 API 无真正"曝光"指标, 用页面总浏览 viewCount 近似):
-   *    viewCount→exposure(浏览总次数, 近似曝光), browseCount→browse, wantCount→wantNum。
-   *    分批 50 件, 每件间隔 350ms(agent 侧自带), 全量约 3 分钟。 */
+  /* 8. 只采集接口返回且通过验证的浏览/想要整数；不把 viewCount 冒充曝光。
+   *    按50件分批，缺失或异常值不覆盖旧值。 */
   private async browseStats() {
     if (this.browseRunning) return;
     this.browseRunning = true;
@@ -419,37 +416,58 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       const CHUNK = 50;
       let updated = 0;
       let failed = false;
+      let stopReason: string | null = null;
       for (let i = 0; i < ids.length; i += CHUNK) {
         const chunk = ids.slice(i, i + CHUNK);
         let r: any = null;
         try {
           r = await this.panRef.callXy('post', '/api/mtop/pagejob', { items: chunk }, 300_000);
         } catch { failed = true; break; }
+        const upstreamErrors = Array.isArray(r?.errors) ? r.errors : [];
+        const validationRequired = [r?.loginDetail, r?.error, ...upstreamErrors].some(
+          (value) => typeof value === 'string' && /FAIL_SYS_USER_VALIDATE|RGV587_ERROR/.test(value),
+        );
+        if (validationRequired) {
+          failed = true;
+          stopReason = '闲鱼要求完成验证，本轮停止采集，保留已有数据';
+          if (!Array.isArray(r?.stats) || r?.login !== true) break;
+        }
         if (r?.login !== true || !Array.isArray(r.stats)) { failed = true; break; }
         const pending = new Set(chunk);
+        const collectedAt = new Date().toISOString();
         for (const s of r.stats) {
           const gid = String(s?.id ?? '');
           if (!pending.has(gid)) continue;
-          const patch: Partial<Pick<Product, 'exposure' | 'browse' | 'wantNum'>> = {};
-          for (const [key, raw] of [['exposure', s.view], ['browse', s.browse], ['wantNum', s.want]] as const) {
+          const patch: Partial<Pick<Product, 'browse' | 'wantNum' | 'browseCollectedAt' | 'wantCollectedAt'>> = {};
+          for (const [key, stamp, raw] of [['browse', 'browseCollectedAt', s.browse], ['wantNum', 'wantCollectedAt', s.want]] as const) {
             if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
             const value = Number(raw);
-            if (Number.isSafeInteger(value) && value >= 0) patch[key] = value;
+            if (Number.isSafeInteger(value) && value >= 0) {
+              patch[key] = value;
+              patch[stamp] = collectedAt;
+            }
           }
-          const fields = Object.keys(patch).length;
+          const fields = Object.keys(patch).length / 2;
           if (!fields) continue;
           pending.delete(gid);
           const result = await this.productRepo.update({ goodsId: gid, itemStatus: 1 }, patch);
           if (result.affected) updated++;
-          if (fields < 3 || !result.affected) failed = true;
+          if (fields < 2 || !result.affected) failed = true;
         }
-        if (pending.size || r.errors?.length) failed = true;
+        if (stopReason) break;
+        if (pending.size || upstreamErrors.length) failed = true;
+        if (pending.size === chunk.length) {
+          stopReason = '当前批次未返回有效浏览或想要数据，本轮停止采集，保留已有数据';
+          break;
+        }
       }
       status.count += updated;
-      status.last_error = failed || !updated ? `数据缺失或拉取失败：${updated}/${ids.length} 件已更新` : null;
+      status.last_error = stopReason
+        ? `${stopReason}：${updated}/${ids.length} 件已更新`
+        : failed || !updated ? `数据缺失或拉取失败：${updated}/${ids.length} 件已更新` : null;
       if (updated > 0) status.last_at = new Date().toISOString();
       if (updated > 0) {
-        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, failed ? 0 : 1,
+        await this.logs.add('系统', `📊 浏览/想要统计已更新 ${updated} 件商品`, failed ? 0 : 1,
           `mtop 通道 pc.detail 批量拉取, 全量 ${ids.length} 件在售；${status.last_error || '完成'}`);
       }
     } finally {

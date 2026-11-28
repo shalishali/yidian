@@ -44,6 +44,7 @@
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
       </div>
 
+      <p class="tip">曝光暂无可验证的数据来源；浏览和想要显示最近一次有效采集值。「未采集」不等于 0。</p>
       <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail" @selection-change="(s) => (selected = s)">
         <el-table-column type="selection" width="42" />
         <el-table-column label="商品" min-width="300">
@@ -71,6 +72,15 @@
             <div v-if="row.groupon_price != null" style="font-size:12px;color:#0FA36B;">免拼 ¥{{ row.groupon_price }}</div>
             <div v-if="row.publish_time" style="font-size:11px;color:#9A9EB8;margin-top:2px;" title="上架时间">🕐 {{ row.publish_time.slice(5, 16) }}</div>
           </template>
+        </el-table-column>
+        <el-table-column label="曝光" width="90" align="right">
+          <template #default="{ row }">{{ formatMetric(row.exposureNum) }}</template>
+        </el-table-column>
+        <el-table-column label="浏览" width="90" align="right">
+          <template #default="{ row }"><span :title="metricTime(row.browseCollectedAt)">{{ formatMetric(row.browseCount) }}</span></template>
+        </el-table-column>
+        <el-table-column label="想要" width="90" align="right">
+          <template #default="{ row }"><span :title="metricTime(row.wantCollectedAt)">{{ formatMetric(row.wantNum) }}</span></template>
         </el-table-column>
         <el-table-column label="库存" width="80">
           <template #default="{ row }">
@@ -202,9 +212,9 @@
           <el-descriptions-item label="库存">{{ detailRow.quan }}</el-descriptions-item>
           <el-descriptions-item label="虚拟商品">{{ detailRow.is_virtual ? '是' : '否' }}</el-descriptions-item>
           <el-descriptions-item label="运费">¥{{ detailRow.freight || 0 }}</el-descriptions-item>
-          <el-descriptions-item label="曝光">{{ detailRow.exposureNum || 0 }}</el-descriptions-item>
-          <el-descriptions-item label="浏览">{{ detailRow.browseCount || 0 }}</el-descriptions-item>
-          <el-descriptions-item label="想要">{{ detailRow.wantNum || 0 }}</el-descriptions-item>
+          <el-descriptions-item label="曝光">{{ formatMetric(detailRow.exposureNum) }}</el-descriptions-item>
+          <el-descriptions-item label="浏览"><span :title="metricTime(detailRow.browseCollectedAt)">{{ formatMetric(detailRow.browseCount) }}</span></el-descriptions-item>
+          <el-descriptions-item label="想要"><span :title="metricTime(detailRow.wantCollectedAt)">{{ formatMetric(detailRow.wantNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="发货配置">
             <el-tag v-if="detailRow.ydisks_rule" type="success" size="small">Ydisks 规则</el-tag>
             <el-tag v-else-if="detailRow.executor === 'yidian'" type="warning" size="small">yidian 引擎</el-tag>
@@ -244,6 +254,8 @@ const count = ref(0);
 const header = ref({ total: 0 });
 const shops = ref([]);
 const loading = ref(false);
+const formatMetric = (value) => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '未采集';
+const metricTime = (value) => value ? `最近采集：${fmtTime(value)}` : '尚未采集';
 
 // P0.4 来源标注（白名单外/未标注在发布与重发布时被拦截）
 const selected = ref([]);
