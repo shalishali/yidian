@@ -49,6 +49,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
       browse_stats: { count: 0, last_at: null, last_error: null, note: '通过 mtop 采集浏览和想要；不采集曝光' },
+      netdisk_audit: { count: 0, last_at: null, last_error: null, note: '已发布商品 vs 网盘源文件对账(24h 一轮, 缺失即告警)' },
     },
   };
 
@@ -57,6 +58,10 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
   private browseIntervalTicks = Number(process.env.BROWSE_INTERVAL_TICKS || 60); // 真实拉取间隔: 默认 60 轮 = 30 分钟
   private browseFirstTick = Number(process.env.BROWSE_FIRST_TICK || 10);          // 首次探测: 启动后 ~5min
   private lastBrowseRun = -1000;      // 上次"真实拉取"的 tick(未登录空转不计), 初值负数让首轮探测即可能触发
+
+  /* 网盘对账(m05299): 已发布商品 vs 实际网盘源文件, 24h 一轮; 失败 30min 后重试 */
+  private netdiskRunning = false;
+  private netdiskNextAt = Date.now() + 10 * 60_000; // 启动后 10min 首跑
 
   constructor(
     @InjectRepository(Product) private productRepo: Repository<Product>,
@@ -101,6 +106,10 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
         && (this.tickCount - this.browseFirstTick) % 10 === 0
         && this.tickCount - this.lastBrowseRun >= this.browseIntervalTicks) {
         this.browseStats().catch(() => {});
+      }
+      // 网盘对账: 24h 一轮(失败 30min 重试), 手动触发走 /adminapi/engine/netdisk_audit
+      if (Date.now() >= this.netdiskNextAt) {
+        this.netdiskAudit().catch(() => {});
       }
       this.stats.last_tick = new Date().toISOString();
     } catch (e: any) {
@@ -394,6 +403,77 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
 
   /* 8. 只采集接口返回且通过验证的浏览/想要整数；不把 viewCount 冒充曝光。
    *    按50件分批，缺失或异常值不覆盖旧值。 */
+  /* 网盘对账: 调 xy /api/audit/netdisk, 已发布商品的网盘源文件缺失→红色告警;
+     每日推送一条摘要(可看清 分区库存/已上架/主库 结构)。 */
+  private async netdiskAudit() {
+    if (this.netdiskRunning) return;
+    this.netdiskRunning = true;
+    const status = this.stats.tasks.netdisk_audit as any;
+    try {
+      const r: any = await this.panRef.callXy('get', '/api/audit/netdisk', undefined, 240_000);
+      if (r?.error) throw new Error(String(r.error));
+      const rep = r?.data || r || {};
+      // v3 语义: xy 侧已做引擎在售过滤 + 分享链活性探测, missing_live=死链(真风险);
+      // 名字匹配不到但链接活着 = 盘点口径差异, 只计数。旧 v1/v2 兼容: 无 missing_live 时回退本地在售过滤。
+      let liveMissing: any[] = Array.isArray(rep.missing_live) ? rep.missing_live : [];
+      const missingCount = Array.isArray(rep.missing) ? rep.missing.length : (rep.name_unmatched ?? 0);
+      if (!Array.isArray(rep.missing_live)) {
+        const missing: any[] = Array.isArray(rep.missing) ? rep.missing : [];
+        try {
+          const ids = missing.map((m) => String(m.item_id || '')).filter(Boolean);
+          if (ids.length) {
+            const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
+            const live = new Set(rows.map((x) => String(x.goodsId)));
+            liveMissing = missing.filter((m) => live.has(String(m.item_id || '')));
+          }
+        } catch { liveMissing = missing; /* 查询失败保守: 全量告警 */ }
+      }
+      const zones: any = rep.zones || {};
+      status.count += 1;
+      status.last_at = new Date().toISOString();
+      status.last_error = rep.warning ? String(rep.warning) : null;
+      status.last_report = {
+        published_total: rep.published_total ?? null,
+        matched: rep.matched ?? null,
+        name_unmatched: rep.name_unmatched ?? missingCount ?? null,
+        live_unmatched: rep.live_unmatched ?? null,
+        link_alive: rep.link_alive ?? null,
+        missing: missingCount ?? null,
+        missing_live: liveMissing.length,
+        walked_total: rep.walked_total ?? null,
+        zones,
+      };
+      const zoneLine = Object.entries(zones).map(([k, v]) => `${k}=${v}`).join(' ');
+      if (rep.warning) {
+        await this.logs.add('系统', '📦 网盘对账完成(带警告)', 0, String(rep.warning).slice(0, 160));
+      }
+      if (liveMissing.length) {
+        const list = liveMissing.slice(0, 5).map((m) => `「${String(m.name).slice(0, 18)}」${m.reason ? `(${String(m.reason).slice(0, 20)})` : ''}`).join('、');
+        this.push.send('🔴 网盘文件缺失',
+          `${liveMissing.length} 个在售商品的网盘分享链已失效：${list}${liveMissing.length > 5 ? ' 等' : ''}——买家付款后将拿不到货，请补链或下架`).catch(() => {});
+        await this.logs.add('系统', '📦 网盘对账发现缺失', 0,
+          `在售死链 ${liveMissing.length}（名字未匹配 ${missingCount} 条但链接已核实存活的不计）: ${list}`);
+      } else {
+        this.push.send('📦 网盘对账正常',
+          `在售商品分享链全部存活（名字盘点未匹配 ${missingCount} 条不报警）；网盘: ${zoneLine}`).catch(() => {});
+        await this.logs.add('系统', '📦 网盘对账完成', 1,
+          `在售链接全部存活; 名字未匹配 ${missingCount} 条; 网盘: ${zoneLine}`);
+      }
+      this.netdiskNextAt = Date.now() + 24 * 3600_000;
+    } catch (e: any) {
+      status.last_error = String(e?.message || e).slice(0, 160);
+      this.netdiskNextAt = Date.now() + 30 * 60_000; // xy 离线时 30min 后重试
+    } finally {
+      this.netdiskRunning = false;
+    }
+  }
+
+  /** 手动触发网盘对账(管理端路由 engine/netdisk_audit) */
+  async netdiskAuditNow() {
+    await this.netdiskAudit();
+    return this.stats.tasks.netdisk_audit;
+  }
+
   private async browseStats() {
     if (this.browseRunning) return;
     this.browseRunning = true;
@@ -482,6 +562,10 @@ export class TasksController {
 
   @Get('engine/tasks_status')
   status() { return this.sched.stats; }
+
+  /** 手动触发一次网盘对账(已发布商品 vs 网盘文件) */
+  @Get('engine/netdisk_audit')
+  async netdiskAudit() { return this.sched.netdiskAuditNow(); }
 }
 
 @Module({
