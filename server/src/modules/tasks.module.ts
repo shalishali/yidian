@@ -48,8 +48,14 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       pending_close: { count: 0, last_at: null, note: '全局待付款超时关单(auto_close_pending)' },
       stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
+      browse_stats: { count: 0, last_at: null, note: '每小时 mtop pc.detail 拉取曝光/浏览/想要' },
     },
   };
+
+  /* 曝光/浏览统计(mtop 通道专用) */
+  private browseRunning = false;      // 进行中防重入
+  private browseIntervalTicks = Number(process.env.BROWSE_INTERVAL_TICKS || 120); // 默认 120 轮 = 1 小时
+  private browseFirstTick = Number(process.env.BROWSE_FIRST_TICK || 10);          // 启动后 ~5min 先跑一次
 
   constructor(
     @InjectRepository(Product) private productRepo: Repository<Product>,
@@ -89,6 +95,10 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       await this.tokenKeepalive();
       await this.stuckOrderAlarm();
       if (this.tickCount % this.ruleCheckTicks === 0) await this.ruleDropAlarm();
+      if (this.tickCount === this.browseFirstTick
+        || (this.tickCount > this.browseFirstTick && (this.tickCount - this.browseFirstTick) % this.browseIntervalTicks === 0)) {
+        this.browseStats().catch(() => {});
+      }
       this.stats.last_tick = new Date().toISOString();
     } finally {
       this.running = false;
@@ -373,6 +383,58 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       this.push.send('🔴 发货规则滑坡', `引擎自动发货规则从 ${baseline} 降到 ${count} 条——新付款订单将不会自动发货！请检查账号并重建规则`).catch(() => {});
       this.stats.tasks.rule_drop_alarm.count += 1;
       this.stats.tasks.rule_drop_alarm.last_at = new Date().toISOString();
+    }
+  }
+
+  /* 8. 曝光/浏览/想要统计：agent 页面内批量调 mtop.taobao.idle.pc.detail 提取数字,
+   *    写入 product.exposure/browse/wantNum。mtop 登录后自动生效。
+   *    字段映射(闲鱼详情 API 无真正"曝光"指标, 用页面总浏览 viewCount 近似):
+   *    viewCount→exposure(浏览总次数, 近似曝光), browseCount→browse, wantCount→wantNum。
+   *    分批 50 件, 每件间隔 350ms(agent 侧自带), 全量约 3 分钟。 */
+  private async browseStats() {
+    if (this.browseRunning) return;
+    this.browseRunning = true;
+    try {
+      // mtop 未登录直接跳过(不告警——登录有专门的码/状态展示)
+      let st: any = null;
+      try { st = await this.panRef.callXy('get', '/api/mtop/status', undefined, 15_000); } catch { return; }
+      if (!st || st.loggedIn !== true) return;
+
+      const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
+      const ids = rows.map((r) => String(r.goodsId)).filter((id) => /^\d{8,}$/.test(id));
+      if (!ids.length) return;
+
+      const CHUNK = 50;
+      let updated = 0;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const chunk = ids.slice(i, i + CHUNK);
+        let r: any = null;
+        try {
+          r = await this.panRef.callXy('post', '/api/mtop/pagejob', { items: chunk }, 300_000);
+        } catch { break; }
+        const stats: any[] = (r && Array.isArray(r.stats)) ? r.stats : [];
+        if (r && r.login === false) break; // 会话中途掉了, 等下一轮
+        for (const s of stats) {
+          const gid = String(s.id || '');
+          const want = Number(s.want), view = Number(s.view), browse = Number(s.browse);
+          if (!/^\d{8,}$/.test(gid)) continue;
+          if (!Number.isFinite(view) && !Number.isFinite(browse) && !Number.isFinite(want)) continue;
+          await this.productRepo.update(gid, {
+            exposure: Number.isFinite(view) ? view : 0,
+            browse: Number.isFinite(browse) ? browse : 0,
+            wantNum: Number.isFinite(want) ? want : 0,
+          });
+          updated++;
+        }
+      }
+      this.stats.tasks.browse_stats.count += updated;
+      this.stats.tasks.browse_stats.last_at = new Date().toISOString();
+      if (updated > 0) {
+        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, 1,
+          `mtop 通道 pc.detail 批量拉取, 全量 ${ids.length} 件在售。`);
+      }
+    } finally {
+      this.browseRunning = false;
     }
   }
 }
