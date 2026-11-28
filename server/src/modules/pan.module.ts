@@ -331,6 +331,17 @@ export class PanController {
     return { hits, ok: !hits.length };
   }
 
+  /** P0.2: 把词库(banned_words KV)同步到 xy config batch.banned_words ——
+   *  xy AI 文案生成后的 _safe_desc_check 用同一份词表扫描重写(前端保存词库后调一次) */
+  @Post('publish/words_sync')
+  async wordsSync() {
+    const words = await this.compliance.getWords();
+    if (!words.length) return { ok: false, reason: '词库为空' };
+    const r: any = await this.svc.callXy('post', '/api/config', { batch: { banned_words: words } }, 15_000)
+      .catch(() => null);
+    return { ok: !!r, count: words.length, reason: r ? undefined : 'xy 离线或未配置' };
+  }
+
   /** xy 上架档案的原始文件名列表（繁体/原始命名，与网盘文件名一致——用于"已上架"标记匹配） */
   @Get('publish/listed_names')
   async listedNames() {

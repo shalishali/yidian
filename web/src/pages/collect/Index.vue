@@ -403,6 +403,11 @@ async function saveWords() {
     const d = await http.post('/compliance/words', { words: wordsText.value.split('\n') });
     ElMessage.success(`词库已保存（${d.count} 个词）`);
     wordsDlg.value = false;
+    /* P0.2: 同步到 xy —— AI 文案生成后的自动扫描重写用同一份词表(xy 离线时仅存本地) */
+    http.post('/pan/publish/words_sync').then((s) => {
+      if (s && s.ok) ElMessage.success(`词库已同步到 xy（${s.count} 个词，AI 文案自动扫描启用）`);
+      else ElMessage.warning('词库已存本地，但 xy 离线未能同步——xy 在线后再保存一次即可');
+    }).catch(() => {});
   } catch (e) { ElMessage.error('保存失败'); }
   finally { wordsBusy.value = false; }
 }
