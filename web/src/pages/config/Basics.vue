@@ -75,15 +75,16 @@
 
         <el-tab-pane label="微信推送(真实)" name="4">
           <el-alert type="info" :closable="false" style="margin-bottom:12px;"
-            title="PushPlus（pushplus.plus，免费 200 条/天）或 Server酱（sct.ftqq.com，免费 5 条/天）——微信扫码登录官网复制 token 填入即可。推送事件：新订单 / 卡密库存预警 / 店铺离线 / 自动发货失败。" />
+            title="三选一：Server酱（sct.ftqq.com，微信扫码取 SendKey，免费 5 条/天，无需实名）；WxPusher（wxpusher.zjiecode.com，App 扫码即得 SPT，永久免费 2000 条/天，无需注册）；PushPlus（pushplus.plus，免费 200 条/天，需实名）。推送事件：新订单 / 卡密库存预警 / 店铺离线 / 自动发货失败 / 卡单与规则滑坡告警。" />
           <el-form label-width="110px" style="max-width:560px;">
             <el-form-item label="启用推送">
               <el-switch v-model="push.enabled" :active-value="1" :inactive-value="0" />
             </el-form-item>
             <el-form-item label="渠道">
               <el-radio-group v-model="push.provider">
-                <el-radio value="pushplus">PushPlus</el-radio>
                 <el-radio value="serverchan">Server酱</el-radio>
+                <el-radio value="wxpusher">WxPusher</el-radio>
+                <el-radio value="pushplus">PushPlus</el-radio>
               </el-radio-group>
             </el-form-item>
             <el-form-item label="Token/Key">
