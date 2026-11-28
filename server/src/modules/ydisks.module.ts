@@ -34,6 +34,9 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   private itemTimer: any = null;
   private running = false;
   private itemSync: Promise<{ synced: number }> | null = null;
+  private nickSync: Promise<number> | null = null;
+  private lastNickSyncAt = 0;
+  private lastMtopNickSyncAt = 0;
 
   stats: any = {
     enabled: true,
@@ -101,10 +104,9 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         // 部分列查询须带上守卫逻辑用到的列:
         // - orderStatus: 状态前进判定(P1)需要真实库值; 不加载则判定恒 false——
         //   存量单状态从不前进, 且下 sendTime 兜底每轮把已发货单擦成 null。
-        // - buyerNick/sendTime/payTime: 守卫注释「已补全过昵称不再覆盖」「保留已发货时间」
-        //   都依赖真实库值, 不加载等于没写守卫(save 会把 undefined 之外的显式值写回)。
+        // - sendTime/payTime 要保留库值；刻意不加载 buyerNick，避免 save 写回旧昵称。
         const exists = await this.orderRepo.findOne({ where: { orderId },
-          select: ['orderId', 'beizu', 'orderStatus', 'buyerNick', 'sendTime', 'payTime', 'createTime', 'isBargain'] });
+          select: ['orderId', 'beizu', 'orderStatus', 'buyerUid', 'sendTime', 'payTime', 'createTime', 'isBargain'] });
         const st = STATUS_MAP[String(o.order_status || o.status || '').toLowerCase()];
         const created = o.created_at ? String(o.created_at) : null;
         if (!exists) fresh += 1;
@@ -118,10 +120,8 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         row.goodsId = String(o.item_id || row.goodsId || '');
         row.title = String(o.item_title || o.title || row.title || '');
         row.buyerUid = String(o.buyer_id || row.buyerUid || '');
-        // 引擎侧无昵称: 新单先用买家ID占位; 已补全过昵称(enrichBuyerNicks)的不再覆盖回ID
-        if (!row.buyerNick || row.buyerNick === row.buyerUid) {
-          row.buyerNick = String(o.buyer_id || row.buyerNick || '');
-        }
+        // 昵称由独立任务条件更新；订单状态 upsert 不应覆盖其并发结果。
+        if (!exists) row.buyerNick = row.buyerUid;
         row.buyerName = String(o.receiver_name || row.buyerName || '');
         row.buyerPhone = String(o.receiver_phone || row.buyerPhone || '');
         row.buyerAddress = String(o.receiver_address || row.buyerAddress || '');
@@ -163,9 +163,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         }
       }
       // 昵称补全是低优先级慢 IO，不阻塞订单轮询；本轮先完成订单入库/发货。
-      void this.enrichBuyerNicks().catch((e: any) => {
-        this.stats.last_error = `昵称补全: ${String(e?.message || e).slice(0, 100)}`;
-      });
+      this.scheduleNickEnrichment();
       this.stats.last_order_sync = new Date().toISOString();
       this.stats.orders_synced = synced;
       this.stats.new_orders_total += fresh;
@@ -276,63 +274,76 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     return m;
   }
 
-  async enrichBuyerNicks(): Promise<number> {
+  private scheduleNickEnrichment(): void {
+    // 昵称是低优先级补充信息：订单轮询每 10 秒触发，但最多每 60 秒跑一次且只允许单飞。
+    if (this.nickSync || Date.now() - this.lastNickSyncAt < 60_000) return;
+    this.lastNickSyncAt = Date.now();
+    this.nickSync = this.enrichBuyerNicks().then(n => {
+      this.stats.nick_sync_error = null;
+      return n;
+    }).catch((e: any) => {
+      this.stats.nick_sync_error = String(e?.message || e).slice(0, 100);
+      return 0;
+    }).finally(() => { this.nickSync = null; });
+  }
+
+  private async fillBuyerNick(order: Pick<XyOrder, 'orderId' | 'buyerUid'>, nick?: string): Promise<boolean> {
+    const { orderId, buyerUid } = order;
+    if (!buyerUid || !nick?.trim() || nick === buyerUid) return false;
+    const result = await this.orderRepo.createQueryBuilder().update(XyOrder)
+      .set({ buyerNick: nick }).where('orderId = :orderId AND buyerUid = :buyerUid AND isReal = 1', { orderId, buyerUid })
+      .andWhere("(buyerNick IS NULL OR buyerNick = :buyerUid OR buyerNick = '')").execute();
+    return !!result.affected;
+  }
+
+  private async enrichBuyerNicks(): Promise<number> {
     const needFix = await this.orderRepo.createQueryBuilder('o')
-      .where("o.buyerNick = o.buyerUid OR o.buyerNick IS NULL OR o.buyerNick = ''")
-      .andWhere('o.isReal = 1')
+      .select(['o.orderId', 'o.buyerUid'])
+      .where("(o.buyerNick = o.buyerUid OR o.buyerNick IS NULL OR o.buyerNick = '')")
+      .andWhere("o.isReal = 1 AND o.buyerUid <> ''")
+      .orderBy('o.createTime', 'DESC')
+      .addOrderBy('o.orderId', 'DESC')
       .take(500)
       .getMany();
     if (!needFix.length) return 0;
 
     const nickMap = this.nickFromEngineSessions();
-
     let n = 0;
     for (const o of needFix) {
-      const nick = nickMap.get(String(o.buyerUid || ''));
-      if (nick && nick !== o.buyerUid) {
-        o.buyerNick = nick;
-        await this.orderRepo.save(o);
-        n++;
-      }
+      if (await this.fillBuyerNick(o, nickMap.get(o.buyerUid))) n++;
     }
     if (n) await this.logs.add('系统', `会话表补全 ${n} 笔订单的买家昵称`, 1);
 
     // mtop 兜底(网页会话可用时): 只处理仍未补上的
-    if (n < needFix.length) {
-      const still = needFix.filter((o) => nickMap.get(String(o.buyerUid || '')) !== o.buyerNick || o.buyerNick === o.buyerUid);
-      if (still.length) {
-        const mtopMap = new Map<string, string>();
-        for (let page = 1; page <= 3; page++) {
-          try {
-            const r: any = await this.pan.callXy('post', '/api/mtop/call', {
-              api: 'mtop.taobao.idle.trade.merchant.sold.get',
-              data: { pageNumber: page, pageSize: 20 }, version: '1.0',
-            }, 60_000);
-            const ret0 = String((r?.ret || [])[0] || '');
-            if (!ret0.includes('SUCCESS')) break;
-            const items = (((r?.data || {}).module || {}).items) || [];
-            if (!items.length) break;
-            for (const it of items) {
-              const vo = it.buyerInfoVO || {};
-              const bid = String(vo.buyerId || '');
-              const nick = String(vo.userNick || '');
-              if (bid && nick) mtopMap.set(bid, nick);
-            }
-            if (items.length < 20) break;
-          } catch { break; }
-        }
-        let m = 0;
-        for (const o of still) {
-          const nick = mtopMap.get(String(o.buyerUid || ''));
-          if (nick && nick !== o.buyerUid && (o.buyerNick === o.buyerUid || !o.buyerNick)) {
-            o.buyerNick = nick;
-            await this.orderRepo.save(o);
-            m++;
+    const still = needFix.filter((o) => !nickMap.get(String(o.buyerUid || '')) || nickMap.get(String(o.buyerUid || '')) === o.buyerUid);
+    if (still.length && Date.now() - this.lastMtopNickSyncAt >= 10 * 60_000) {
+      this.lastMtopNickSyncAt = Date.now();
+      const mtopMap = new Map<string, string>();
+      for (let page = 1; page <= 3; page++) {
+        try {
+          const r: any = await this.pan.callXy('post', '/api/mtop/call', {
+            api: 'mtop.taobao.idle.trade.merchant.sold.get',
+            data: { pageNumber: page, pageSize: 20 }, version: '1.0',
+          }, 60_000);
+          const ret0 = String((r?.ret || [])[0] || '');
+          if (!ret0.includes('SUCCESS')) break;
+          const items = (((r?.data || {}).module || {}).items) || [];
+          if (!items.length) break;
+          for (const it of items) {
+            const vo = it.buyerInfoVO || {};
+            const bid = String(vo.buyerId || '');
+            const nick = String(vo.userNick || '');
+            if (bid && nick) mtopMap.set(bid, nick);
           }
-        }
-        if (m) await this.logs.add('系统', `mtop 补全 ${m} 笔订单的买家昵称`, 1);
-        n += m;
+          if (items.length < 20) break;
+        } catch { break; }
       }
+      let m = 0;
+      for (const o of still) {
+        if (await this.fillBuyerNick(o, mtopMap.get(o.buyerUid))) m++;
+      }
+      if (m) await this.logs.add('系统', `mtop 补全 ${m} 笔订单的买家昵称`, 1);
+      n += m;
     }
     return n;
   }
