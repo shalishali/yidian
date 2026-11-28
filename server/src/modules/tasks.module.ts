@@ -25,6 +25,14 @@ const TICK_MS = 30_000;
 export class SchedulerService implements OnModuleInit, OnModuleDestroy {
   private timer: any = null;
   private running = false;
+  private tickCount = 0;
+  /* 症状告警状态(2026-11-28 服务器事故复盘: session 过期 11 小时无告警 + 删号级联
+     清空规则无告警, 两个盲区都与 Shop 表无关, 告警不再绑定店铺行) */
+  private stuckAlarmed = new Map<string, number>(); // orderId → 上次告警时刻
+  private lastSessionAlarm = 0;                     // 会话失效告警(1h 冷却)
+  private lastEngineAlarm = 0;                      // 引擎进程告警(1h 冷却)
+  private lastRuleAlarm = 0;                        // 规则滑坡告警(30min 冷却)
+  private ruleCheckTicks = Number(process.env.RULE_ALARM_TICKS || 20); // 默认 20 轮=10min
 
   stats: any = {
     running: false,
@@ -38,6 +46,8 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       groupon_accept: { count: 0, last_at: null, note: '免拼议价延迟接受(60s)/超时失败(10min)' },
       token_keepalive: { count: 0, last_at: null, note: '店铺 Cookie 滚动续期' },
       pending_close: { count: 0, last_at: null, note: '全局待付款超时关单(auto_close_pending)' },
+      stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
+      rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
     },
   };
 
@@ -70,12 +80,15 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return; // 上一轮未结束则跳过
     this.running = true;
     try {
+      this.tickCount += 1;
       await this.autoPolish();
       await this.scheduledPublish();
       await this.limitClose();
       await this.grouponAccept();
       await this.globalPendingClose();
       await this.tokenKeepalive();
+      await this.stuckOrderAlarm();
+      if (this.tickCount % this.ruleCheckTicks === 0) await this.ruleDropAlarm();
       this.stats.last_tick = new Date().toISOString();
     } finally {
       this.running = false;
@@ -250,6 +263,20 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     } else {
       this.sessionFails = 0;
     }
+    /* 事故复盘(2026-11-28): 告警原先只发给 shop 表里的店铺行, 而生产 shop 表
+       为空(店铺在引擎侧) → session 死 11 小时无人知晓。现无条件告警(1h 冷却)。 */
+    const nowMs = Date.now();
+    if (!engineAlive && nowMs - this.lastEngineAlarm > 3600_000) {
+      this.lastEngineAlarm = nowMs;
+      await this.logs.add('系统', '⚠ 引擎进程不可达', 0, 'Ydisks 引擎 /health 无响应，自动发货/订单同步全部停摆');
+      this.push.send('⚠ 引擎进程不可达', 'Ydisks 引擎 /health 无响应，自动发货/订单同步已停摆，请检查引擎服务').catch(() => {});
+    }
+    if (sessionAlive === false && this.sessionFails >= 3 && nowMs - this.lastSessionAlarm > 3600_000) {
+      this.lastSessionAlarm = nowMs;
+      await this.logs.add('系统', '🔴 引擎会话探测失败(连续3轮)', 0,
+        'xy/引擎代理链路异常或闲鱼会话失效，自动发货可能已停摆，请到控制台检查账号登录状态');
+      this.push.send('🔴 引擎会话失效', '连续3轮探测失败，闲鱼会话疑似过期，自动发货已停摆，请扫码重新登录').catch(() => {});
+    }
     const shops = await this.shopRepo.find();
     let renewed = 0;
     for (const s of shops) {
@@ -280,6 +307,72 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     if (renewed) {
       this.stats.tasks.token_keepalive.count = renewed;
       this.stats.tasks.token_keepalive.last_at = new Date().toISOString();
+    }
+  }
+
+  /* 6. 卡单告警(症状网兜底): 真实订单付款后 2 小时仍未发货 → 推送+日志。
+     不猜测死因(会话过期/规则被清/引擎挂掉/Mode B 失败)——只要症状出现就告警,
+     同一订单 6 小时内不重复打扰。2026-11-28 服务器事故: 8 单卡 11 小时无告警。 */
+  private async stuckOrderAlarm() {
+    const now = Date.now();
+    const cutoff = new Date(now - 2 * 3600_000).toISOString();
+    const stuck = await this.orderRepo.createQueryBuilder('o')
+      .where('o.orderStatus = 1')
+      .andWhere('o.isReal = 1')
+      .andWhere('o.sendTime IS NULL')
+      .andWhere("datetime(o.payTime) < datetime(:d)", { d: cutoff })
+      .getMany();
+    let alarmed = 0;
+    for (const o of stuck) {
+      const last = this.stuckAlarmed.get(o.orderId) || 0;
+      if (now - last < 6 * 3600_000) continue;
+      this.stuckAlarmed.set(o.orderId, now);
+      const hours = o.payTime
+        ? Math.max(1, Math.round((now - new Date(o.payTime).getTime()) / 3600_000))
+        : 2;
+      await this.logs.add('系统', `🔴 卡单告警 ${o.orderId.slice(-6)}`, 0,
+        `真实订单「${(o.title || '').slice(0, 24)}」¥${o.money} 付款已 ${hours} 小时未发货（买家 ${o.buyerUid}）。` +
+        '可能原因：引擎会话过期 / 自动发货规则缺失 / 引擎不可达。');
+      this.push.send('🔴 卡单告警', `订单 ...${o.orderId.slice(-6)}「${(o.title || '').slice(0, 20)}」付款已 ${hours} 小时未发货，请检查引擎登录与规则`).catch(() => {});
+      alarmed += 1;
+    }
+    if (alarmed) {
+      this.stats.tasks.stuck_order_alarm.count += alarmed;
+      this.stats.tasks.stuck_order_alarm.last_at = new Date().toISOString();
+    }
+  }
+
+  /* 7. 规则滑坡告警: 引擎自动发货规则数跌破基线一半 → 推送+日志(30min 冷却)。
+     基线持久化在 basic_config(engine_rule_baseline), 规则数上涨时自动抬高。
+     2026-11-28 服务器事故: xy webui 删除死号重登, 引擎级联清空 288 条规则 →
+     登录恢复后自动发货依然全瘫, 无任何告警。 */
+  private async ruleDropAlarm() {
+    let count = -1;
+    try {
+      const r: any = await this.panRef.callXy('get', '/api/yd/automation-rules', undefined, 15_000);
+      const list = r?.rules || r?.data || (Array.isArray(r) ? r : []);
+      if (Array.isArray(list)) count = list.length;
+    } catch {
+      return; // xy/引擎不可达：进程存活另有探测，这里不重复报
+    }
+    if (count < 0) return;
+    const row = await this.basicRepo.findOne({ where: { key: 'engine_rule_baseline' } });
+    const baseline = row ? Number(JSON.parse(row.value || 'null')) : null;
+    if (baseline == null || count > baseline) {
+      const value = JSON.stringify(count);
+      if (row) { row.value = value; await this.basicRepo.save(row); }
+      else await this.basicRepo.save(this.basicRepo.create({ key: 'engine_rule_baseline', value }));
+      return;
+    }
+    const nowMs = Date.now();
+    if (baseline > 0 && count <= Math.floor(baseline / 2) && nowMs - this.lastRuleAlarm > 1800_000) {
+      this.lastRuleAlarm = nowMs;
+      await this.logs.add('系统', '🔴 自动发货规则滑坡', 0,
+        `引擎自动发货规则 ${baseline} → ${count} 条（跌破一半）。常见原因：账号被删除(级联清空规则)、引擎数据被清。` +
+        '请到控制台重新同步商品并重建规则。');
+      this.push.send('🔴 发货规则滑坡', `引擎自动发货规则从 ${baseline} 降到 ${count} 条——新付款订单将不会自动发货！请检查账号并重建规则`).catch(() => {});
+      this.stats.tasks.rule_drop_alarm.count += 1;
+      this.stats.tasks.rule_drop_alarm.last_at = new Date().toISOString();
     }
   }
 }

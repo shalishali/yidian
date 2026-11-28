@@ -55,6 +55,9 @@
 - [x] **P0.5 主图查重**（代码已落地 2026-11-28，本地单测过；效果待上生产观察）：xy 封面生成改「每书取自身真实书影做底图」+ 模板池多样化；发布前 pHash 相似度预检，与在售主图重复即换底图。
   - ✅：`D:\XY\shelf\phash.py`（8×8 dHash、汉明距离 ≤6 判重、.phash-index.json mtime 增量索引）+ shelf 发布主流程钩子（轮换主图直到与库内不重，全撞车告警不阻塞）+ `GET/POST /api/phash/report|check`（xy）+ yidian 薄代理 `pan/phash_report|phash_check` + collect 页「主图查重」全库相似组报告对话框。
   - 真实书影底图 = PDF多图管线（pdf_images.py 渲染页已替代 make_cover 成为首选图源）；同 PDF 拆多品页不重叠。
+- [x] **P0.6 事故复盘护栏**（2026-11-28 服务器事故复盘落地，本地冒烟通过；待上生产部署）：真实订单付款>2h 未发货 → 卡单告警（症状网兜底，不猜死因，同单 6h 冷却）；引擎自动发货规则数跌破基线一半 → 规则滑坡告警（10min 一查，基线存 basic_config `engine_rule_baseline`，涨则自动抬高，30min 冷却）；引擎/会话告警与 Shop 表解耦（原告警绑店铺行，生产 shop 表空 → session 死 11 小时无告警）。
+  - 事故链：闲鱼 Session 01:53 过期 → 8 单卡 11h 无告警 → 用户在 xy webui 删死号重登 → 引擎级联清空 288 条规则 + 商品表 → 登录恢复后自动发货依然全瘫。三项告警任一在位都能把事故窗口压到 ≤2 小时。
+  - 落点：tasks.module.ts stuckOrderAlarm / ruleDropAlarm / tokenKeepalive 无条件告警；RULE_ALARM_TICKS 环境变量可调检查频率（默认 20 轮=10min）。
 
 ### Phase 1 —— 3000 级铺货能力（Phase 0 验收后）
 
