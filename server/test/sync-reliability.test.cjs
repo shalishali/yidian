@@ -19,7 +19,7 @@ test('product display hides legacy metrics and preserves a collected zero', () =
   });
 });
 
-function itemFixture(snapshot, rules, engineRows = []) {
+function itemFixture(snapshot, rules, engineRows = [], opts = {}) {
   const calls = [];
   const rows = new Map([
     ['10000001', { goodsId: '10000001', itemStatus: 1, polishingOpen: 0, ydisksRule: 1 }],
@@ -35,11 +35,14 @@ function itemFixture(snapshot, rules, engineRows = []) {
   const products = {
     findOne: async ({ where }) => rows.get(where.goodsId),
     create: row => row,
-    save: async row => rows.set(row.goodsId, row),
+    save: async row => { (Array.isArray(row) ? row : [row]).forEach(r => rows.set(r.goodsId, r)); },
+    find: async ({ where }) => [...rows.values()].filter(r => where.itemStatus === undefined || r.itemStatus === where.itemStatus),
     manager: { transaction: async work => { calls.push('transaction'); await work(tx); } },
   };
   const pan = { async callXy(_, path) {
     calls.push(path);
+    if (path === '/api/yd/accounts') return opts.accounts ?? {};
+    if (path === '/api/yd/items/get-all-from-account') return opts.refresh ?? {};
     if (path === '/api/mtop/items') return snapshot;
     if (path === '/api/items?limit=0') return [{ item_id: '10000002', nocargo: true }];
     if (path === '/api/yd/items') return engineRows;
@@ -183,5 +186,38 @@ test('empty batches and logged-out runs do not advance last successful update', 
     assert.equal(writes.length, 0);
     assert.equal(status.last_at, null);
     assert.ok(status.last_error);
+  }
+});
+
+test('engine platform refresh is authoritative: missing items delist, new items upsert', async () => {
+  const { service, calls, rows } = itemFixture(null, [], [
+    { item_id: '10000001', item_title: 'still live' },
+    { item_id: '10000003', item_title: 'brand new' },
+  ], { accounts: ['ACC1'], refresh: { success: true, total_count: 2, saved_count: 2 } });
+  assert.deepEqual(await service.syncItems(), { synced: 2 });
+  assert.ok(calls.includes('/api/yd/items/get-all-from-account'));
+  assert.ok(!calls.includes('/api/mtop/items'), 'mtop 不必再探测——引擎刷新已给出权威名单');
+  assert.equal(rows.get('10000001').itemStatus, 1);
+  assert.equal(rows.get('10000002').itemStatus, 0, '平台名单缺失 → 自动下架');
+  assert.equal(rows.get('10000002').isShow, 0);
+  assert.equal(rows.get('10000003').itemStatus, 1, '平台新商品 → upsert');
+});
+
+test('engine refresh reactivates a row previously marked off in yidian', async () => {
+  const { service, rows } = itemFixture(null, [], [
+    { item_id: '10000001' }, { item_id: '10000002' },
+  ], { accounts: ['ACC1'], refresh: { success: true, total_count: 2 } });
+  rows.get('10000002').itemStatus = 0;
+  await service.syncItems();
+  assert.equal(rows.get('10000002').itemStatus, 1, '权威名单里在售 → 重新激活');
+});
+
+test('empty or failed engine refresh keeps conservative fallback', async () => {
+  for (const refresh of [{ success: true, total_count: 0 }, { success: false }]) {
+    const { service, calls, rows } = itemFixture(null, [], [{ item_id: '10000001' }],
+      { accounts: ['ACC1'], refresh });
+    await service.syncItems();
+    assert.ok(calls.includes('/api/mtop/items'), '刷新不可信 → 回退 mtop');
+    assert.equal(rows.get('10000002').itemStatus, 1, '非权威来源不按缺项下架');
   }
 });

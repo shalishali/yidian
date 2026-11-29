@@ -362,6 +362,39 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
 
   private async syncItemsOnce(): Promise<{ synced: number }> {
     try {
+      let list: any[] = [];
+      // ① 首选：让引擎用自身闲鱼会话从平台全量刷新在售表（get-all-from-account）。
+      //    引擎自己分页拉全并返回 success/total_count —— 这是可验证的权威名单，
+      //    可以安全地"按缺项下架"（闲鱼 App 手动下架/违规移除的商品会自然消失）。
+      //    不依赖 mtop 通道（mtop 登录态频繁被平台风控踢掉）。
+      let engineAuthoritative = false;
+      try {
+        const acc: any = await this.pan.callXy('get', '/api/yd/accounts', undefined, 30_000).catch(() => null);
+        const accIds = Array.isArray(acc?.data) ? acc.data : (Array.isArray(acc) ? acc : []);
+        for (const cid of accIds.slice(0, 5)) {
+          const r: any = await this.pan.callXy('post', '/api/yd/items/get-all-from-account',
+            { cookie_id: String(cid) }, 120_000).catch(() => null);
+          // total_count>0 防止"账号异常返回空名单"被当成权威（空名单会误下架全店）
+          if (r?.success === true && Number(r?.total_count) > 0) engineAuthoritative = true;
+        }
+      } catch { /* 引擎刷新失败 → 走 mtop 回退 */ }
+      if (engineAuthoritative) {
+        const d: any = await this.pan.callXy('get', '/api/yd/items', undefined, 60_000);
+        const rows = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : null);
+        if (!rows || d?.success === false || d?.error) throw new Error('引擎商品接口返回无效数据');
+        if (rows.length === 0) { engineAuthoritative = false; } // 空表不当作权威
+        else {
+          list = rows;
+          this.stats.item_source = '引擎(平台刷新)';
+          this.stats.item_source_note = '引擎会话从平台全量拉取，权威名单，支持缺项下架';
+        }
+      }
+      if (!engineAuthoritative) {
+      // ② 回退：mtop 全量在售（经 xy /api/mtop/items，闲鱼网页同款通路）——
+      //    Ydisks 引擎 /items 实测漏拉 41%（166/264，缺 108 个；引擎为编译产物无法修复），
+      //    易店（同款通路）确认闲鱼真实在售 264。需 mtop 扫码登录。
+      // ③ 双回退：引擎本地表（未经刷新的快照），item_source 标注数据不完整。
+      //    引擎目录可能过期：回退源只 upsert，不按缺项下架，也不把已下架商品拉回在售。
       const snapshot: any = await this.pan.callXy('get', '/api/mtop/items', undefined, 130_000).catch(() => null);
       const items = Array.isArray(snapshot?.items) && !snapshot.error && snapshot.success !== false ? snapshot.items : [];
       const validMtopItems = items.filter((it: any) => /^\d{8,}$/.test(String(it?.item_id ?? it?.itemId ?? '')));
@@ -370,7 +403,6 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
       this.stats.item_source = hasMtopItems ? 'mtop(未确认完整)' : '引擎(不完整)';
       this.stats.item_source_note = hasMtopItems ? '未确认全量，仅更新返回的商品，不按缺失项下架'
         : (snapshot?.error ? `mtop: ${String(snapshot.error).slice(0, 60)}` : 'mtop 未返回可用商品名单');
-      let list: any[];
       if (hasMtopItems) {
         list = validMtopItems;
       } else {
@@ -378,6 +410,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         const rows = Array.isArray(d?.data) ? d.data : (Array.isArray(d) ? d : null);
         if (!rows || d?.success === false || d?.error) throw new Error('引擎商品接口返回无效数据');
         list = rows;
+      }
       }
       let n = 0;
       for (const it of list) {
@@ -395,8 +428,9 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           if (!p.sliderImage?.length) p.sliderImage = [image];
         }
         if (price > 0) p.price = price;
-        // 引擎目录可能过期：回退时不把已下架商品重新标为在售。
-        if (hasMtopItems || !existing) { p.itemStatus = 1; p.isShow = 1; }
+        // 权威名单（引擎平台刷新）里的商品都在闲鱼真实在售：重新激活曾被误标的下架行；
+        // 引擎目录可能过期：mtop/未刷新回退源不把已下架商品重新标为在售。
+        if (engineAuthoritative || !existing) { p.itemStatus = 1; p.isShow = 1; }
         p.isVirtual = 1;
         // 新商品默认开自动擦亮（轮换 3 个时段防风控）
         if (!existing) {
@@ -415,6 +449,19 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           }));
         }
         n++;
+      }
+      // ④ 权威名单对账：yidian 标着在售、但平台名单里已经没有的商品
+      //    = 用户在闲鱼 App 手动下架 / 平台违规移除 —— 标记下架，让数量与闲鱼一致。
+      if (engineAuthoritative && list.length > 0) {
+        const liveIds = new Set(list.map((it: any) => String(it?.item_id ?? it?.itemId ?? '')).filter((g: string) => /^\d{8,}$/.test(g)));
+        const liveRows = await this.productRepo.find({ where: { itemStatus: 1 } });
+        const gone = liveRows.filter(p => /^\d{8,}$/.test(p.goodsId) && !liveIds.has(p.goodsId));
+        if (gone.length) {
+          for (const p of gone) { p.itemStatus = 0; p.isShow = 0; }
+          await this.productRepo.save(gone);
+          const sample = gone.slice(0, 3).map(p => String(p.storeName || p.goodsId).slice(0, 14)).join('、');
+          await this.logs.add('系统', `平台对账：${gone.length} 个商品已不在闲鱼在售（${sample}${gone.length > 3 ? '…' : ''}），已自动标记下架`, 1);
+        }
       }
       // 引擎在售同步后跑 xy 上架档案收尾（真实发货文案/库存/免拼价）。
       // xy 档案是补充信息源，不是可靠的在售名单；不允许根据 nocargo 下架。
