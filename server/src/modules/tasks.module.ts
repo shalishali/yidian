@@ -478,77 +478,60 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     if (this.browseRunning) return;
     this.browseRunning = true;
     try {
-      // mtop 未登录直接跳过(不计入 lastBrowseRun, 5min 后再探测)
-      let st: any = null;
       const status = this.stats.tasks.browse_stats;
-      try { st = await this.panRef.callXy('get', '/api/mtop/status', undefined, 15_000); }
-      catch { status.last_error = '无法检查 mtop 登录状态'; return; }
-      if (st?.loggedIn !== true) {
-        status.last_error = st?.loggedIn === false ? 'mtop 未登录，保留上次数据' : 'mtop 登录状态未知';
+      // 页面会话探活：数据罗盘走 agent 页面内调用，Node token 活不代表页面活。
+      let probe: any = null;
+      try { probe = await this.panRef.callXy('get', '/api/mtop/login_check?probe=1', undefined, 30_000); }
+      catch { status.last_error = '无法检查 mtop 页面会话'; return; }
+      if (probe?.state !== 'SUCCESS' || probe?.page_login !== true) {
+        status.last_error = 'mtop 页面会话未登录，保留上次数据';
         return;
       }
 
-      const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
-      const ids = rows.map((r) => String(r.goodsId)).filter((id) => /^\d{8,}$/.test(id));
-      if (!ids.length) return;
-
       this.lastBrowseRun = this.tickCount; // 节流按尝试计，成功时间单独记录。
-      const CHUNK = 50;
+      let r: any = null;
+      try {
+        r = await this.panRef.callXy('post', '/api/mtop/datacompass', { dateType: 'recent1d', maxPages: 40 }, 300_000);
+      } catch { status.last_error = '数据罗盘拉取超时/失败'; return; }
+      const list = Array.isArray(r?.list) ? r.list : [];
+      if (r?.ok !== true || !list.length) {
+        status.last_error = `数据罗盘返回无效数据：${String(r?.error || '空列表').slice(0, 120)}`;
+        return;
+      }
+
+      // 官方数据罗盘口径：showPv=曝光次数 ipv=浏览次数（近1天），只更新在售且本次返回的品。
+      const rows = await this.productRepo.find({ where: { itemStatus: 1 }, select: ['goodsId'] });
+      const live = new Set(rows.map((x) => String(x.goodsId)));
+      const collectedAt = new Date().toISOString();
       let updated = 0;
       let failed = false;
-      let stopReason: string | null = null;
-      for (let i = 0; i < ids.length; i += CHUNK) {
-        const chunk = ids.slice(i, i + CHUNK);
-        let r: any = null;
-        try {
-          r = await this.panRef.callXy('post', '/api/mtop/pagejob', { items: chunk }, 300_000);
-        } catch { failed = true; break; }
-        const upstreamErrors = Array.isArray(r?.errors) ? r.errors : [];
-        const validationRequired = [r?.loginDetail, r?.error, ...upstreamErrors].some(
-          (value) => typeof value === 'string' && /FAIL_SYS_USER_VALIDATE|RGV587_ERROR/.test(value),
-        );
-        if (validationRequired) {
-          failed = true;
-          stopReason = '闲鱼要求完成验证，本轮停止采集，保留已有数据';
-          if (!Array.isArray(r?.stats) || r?.login !== true) break;
-        }
-        if (r?.login !== true || !Array.isArray(r.stats)) { failed = true; break; }
-        const pending = new Set(chunk);
-        const collectedAt = new Date().toISOString();
-        for (const s of r.stats) {
-          const gid = String(s?.id ?? '');
-          if (!pending.has(gid)) continue;
-          const patch: Partial<Pick<Product, 'browse' | 'wantNum' | 'browseCollectedAt' | 'wantCollectedAt'>> = {};
-          for (const [key, stamp, raw] of [['browse', 'browseCollectedAt', s.browse], ['wantNum', 'wantCollectedAt', s.want]] as const) {
-            if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
-            const value = Number(raw);
-            if (Number.isSafeInteger(value) && value >= 0) {
-              patch[key] = value;
-              patch[stamp] = collectedAt;
-            }
+      const seen = new Set(); // 罗盘翻页漂移可能返回重复 itmId——按 ID 去重，避免重复计数。
+      for (const it of list) {
+        const gid = String(it?.itmId ?? '');
+        if (!gid || seen.has(gid) || !live.has(gid)) continue;
+        seen.add(gid);
+        const patch: Partial<Pick<Product, 'exposure' | 'browse' | 'exposureCollectedAt' | 'browseCollectedAt'>> = {};
+        for (const [key, stamp, raw] of [
+          ['exposure', 'exposureCollectedAt', it.showPv],
+          ['browse', 'browseCollectedAt', it.ipv],
+        ] as const) {
+          if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
+          const value = Number(raw);
+          if (Number.isSafeInteger(value) && value >= 0) {
+            patch[key] = value;
+            patch[stamp] = collectedAt;
           }
-          const fields = Object.keys(patch).length / 2;
-          if (!fields) continue;
-          pending.delete(gid);
-          const result = await this.productRepo.update({ goodsId: gid, itemStatus: 1 }, patch);
-          if (result.affected) updated++;
-          if (fields < 2 || !result.affected) failed = true;
         }
-        if (stopReason) break;
-        if (pending.size || upstreamErrors.length) failed = true;
-        if (pending.size === chunk.length) {
-          stopReason = '当前批次未返回有效浏览或想要数据，本轮停止采集，保留已有数据';
-          break;
-        }
+        if (!Object.keys(patch).length) continue;
+        const result = await this.productRepo.update({ goodsId: gid, itemStatus: 1 }, patch);
+        if (result.affected) updated++; else failed = true;
       }
       status.count += updated;
-      status.last_error = stopReason
-        ? `${stopReason}：${updated}/${ids.length} 件已更新`
-        : failed || !updated ? `数据缺失或拉取失败：${updated}/${ids.length} 件已更新` : null;
-      if (updated > 0) status.last_at = new Date().toISOString();
+      status.last_error = failed ? `部分商品更新失败：${updated}/${list.length} 件已更新` : null;
       if (updated > 0) {
-        await this.logs.add('系统', `📊 浏览/想要统计已更新 ${updated} 件商品`, failed ? 0 : 1,
-          `mtop 通道 pc.detail 批量拉取, 全量 ${ids.length} 件在售；${status.last_error || '完成'}`);
+        status.last_at = new Date().toISOString();
+        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, failed ? 0 : 1,
+          `官方数据罗盘(近1天)返回 ${list.length} 条；${status.last_error || '完成'}`);
       }
     } finally {
       this.browseRunning = false;

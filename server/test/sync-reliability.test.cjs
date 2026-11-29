@@ -10,13 +10,14 @@ test('product display hides legacy metrics and preserves a collected zero', () =
   const row = { exposure: 950, browse: 110, wantNum: 7 };
   assert.deepEqual(service.trafficStats(row), {
     exposureNum: null, browseCount: null, wantNum: null,
-    browseCollectedAt: null, wantCollectedAt: null,
+    exposureCollectedAt: null, browseCollectedAt: null, wantCollectedAt: null,
   });
   const stamp = '2026-11-28T18:00:00.000Z';
   assert.deepEqual(service.trafficStats({ ...row, browse: 0, browseCollectedAt: stamp }), {
     exposureNum: null, browseCount: 0, wantNum: null,
-    browseCollectedAt: stamp, wantCollectedAt: null,
+    exposureCollectedAt: null, browseCollectedAt: stamp, wantCollectedAt: null,
   });
+  assert.equal(service.trafficStats({ ...row, exposure: 0, exposureCollectedAt: stamp }).exposureNum, 0);
 });
 
 function itemFixture(snapshot, rules, engineRows = [], opts = {}) {
@@ -117,71 +118,43 @@ test('rule coverage includes later pages, but duplicate IDs preserve prior flags
   }
 });
 
-function browseFixture(response, loggedIn = true) {
+function browseFixture(compass, probe = { state: 'SUCCESS', page_login: true }) {
   const writes = [];
   const service = new SchedulerService({
     find: async () => [{ goodsId: '10000001' }, { goodsId: '10000002' }],
     update: async (...args) => { writes.push(args); return { affected: 1 }; },
   }, null, null, null, null, null, null, { add: async () => {} }, null, null, {
-    callXy: async (_, path) => path.endsWith('/status') ? { loggedIn } : response,
+    callXy: async (_, path) => String(path).includes('login_check') ? probe : compass,
   });
   return { service, writes, status: service.stats.tasks.browse_stats };
 }
 
-test('partial statistics preserve missing values, accept zero, and ignore unrequested IDs', async () => {
-  const { service, writes, status } = browseFixture({ login: true, stats: [
-    { id: '10000001', view: 900, browse: '0', want: '' },
-    { id: '10000002', view: -1, browse: false, want: 'bad' },
-    { id: '10000003', view: 900 },
+test('compass statistics accept zero, reject negative/malformed, and ignore offline items', async () => {
+  const { service, writes, status } = browseFixture({ ok: true, list: [
+    { itmId: '10000001', showPv: 0, ipv: '228' },
+    { itmId: '10000002', showPv: -5, ipv: 'bad' },
+    { itmId: '10000003', showPv: 12, ipv: 4 },
   ] });
   await service.browseStats();
   assert.equal(writes.length, 1);
   assert.deepEqual(writes[0][0], { goodsId: '10000001', itemStatus: 1 });
-  assert.equal(writes[0][1].browse, 0);
-  assert.match(writes[0][1].browseCollectedAt, /^\d{4}-\d\d-\d\dT/);
-  assert.equal('wantNum' in writes[0][1], false);
-  assert.equal('exposure' in writes[0][1], false);
+  assert.equal(writes[0][1].exposure, 0);
+  assert.equal(writes[0][1].browse, 228);
+  assert.match(writes[0][1].exposureCollectedAt, /^\d{4}-\d\d-\d\dT/);
+  // 未在售商品(10000003)不在 repo 返回里 → 不写; 10000002 负数/坏值不写。
+  assert.equal(writes.some(w => w[0].goodsId === '10000002'), false);
+  assert.equal(writes.some(w => w[0].goodsId === '10000003'), false);
   assert.equal(status.count, 1);
   assert.ok(status.last_at);
-  assert.match(status.last_error, /1\/2/);
 });
 
-test('validation and a batch with no valid metrics stop further batch requests', async () => {
-  const ids = Array.from({ length: 51 }, (_, i) => ({ goodsId: String(10000001 + i) }));
-  for (const validation of [true, false]) {
-    let requests = 0;
-    const response = validation ? {
-      login: true,
-      stats: [{ id: ids[0].goodsId, want: 0 }],
-      errors: [`${ids[1].goodsId}:detail:FAIL_SYS_USER_VALIDATE`],
-    } : {
-      login: true,
-      stats: [{ id: ids[0].goodsId, browse: null, want: null }],
-    };
-    const { service, status, writes } = browseFixture(response);
-    service.productRepo.find = async () => ids;
-    const callXy = service.panRef.callXy;
-    service.panRef.callXy = (...args) => {
-      if (args[1].endsWith('/pagejob')) requests++;
-      return callXy(...args);
-    };
-    await service.browseStats();
-    assert.equal(requests, 1);
-    assert.equal(writes.length, validation ? 1 : 0);
-    assert.match(status.last_error, validation ? /要求完成验证/ : /未返回有效/);
-    if (validation) {
-      assert.equal(writes[0][1].wantNum, 0);
-      assert.ok(writes[0][1].wantCollectedAt);
-      assert.equal('browseCollectedAt' in writes[0][1], false);
-    } else {
-      assert.equal(status.last_at, null);
-    }
-  }
-});
-
-test('empty batches and logged-out runs do not advance last successful update', async () => {
-  for (const loggedIn of [true, false]) {
-    const { service, writes, status } = browseFixture({ login: true, stats: [] }, loggedIn);
+test('probe-dead or invalid compass responses never advance last successful update', async () => {
+  for (const [probe, compass] of [
+    [{ state: 'PAGE_DEAD', page_login: false }, { ok: true, list: [{ itmId: '10000001', showPv: 5, ipv: 5 }] }],
+    [{ state: 'SUCCESS', page_login: true }, { ok: true, list: [] }],
+    [{ state: 'SUCCESS', page_login: true }, { ok: false, error: 'ret:FAIL_SYS_SESSION_EXPIRED' }],
+  ]) {
+    const { service, writes, status } = browseFixture(compass, probe);
     await service.browseStats();
     assert.equal(writes.length, 0);
     assert.equal(status.last_at, null);

@@ -95,6 +95,9 @@ export class Product {
   browseCollectedAt: string | null;
   @Column({ type: 'text', nullable: true })
   wantCollectedAt: string | null;
+  /** 曝光采集时间（官方数据罗盘 showPv 口径） */
+  @Column({ type: 'text', nullable: true })
+  exposureCollectedAt: string | null;
   @Column({ type: 'integer', default: 1 })
   itemStatus: number;                // 闲鱼侧状态 1出售中 0已下架
   @Column({ type: 'integer', default: 1 })

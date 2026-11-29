@@ -124,9 +124,10 @@ export class ProductService {
 
   private trafficStats(p: Product) {
     return {
-      exposureNum: null, // 没有经验证的真实曝光来源，历史近似值不展示。
+      exposureNum: p.exposureCollectedAt ? p.exposure : null, // 官方数据罗盘 showPv 口径（近1天）
       browseCount: p.browseCollectedAt ? p.browse : null,
       wantNum: p.wantCollectedAt ? p.wantNum : null,
+      exposureCollectedAt: p.exposureCollectedAt ?? null,
       browseCollectedAt: p.browseCollectedAt ?? null,
       wantCollectedAt: p.wantCollectedAt ?? null,
     };

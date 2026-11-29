@@ -44,7 +44,7 @@
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
       </div>
 
-      <p class="tip">曝光暂无可验证的数据来源；浏览和想要显示最近一次有效采集值。「未采集」不等于 0。</p>
+      <p class="tip">曝光/浏览来自闲鱼官方数据罗盘（近1天口径）；想要暂无官方数据源。「未采集」不等于 0。</p>
       <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail" @selection-change="(s) => (selected = s)">
         <el-table-column type="selection" width="42" />
         <el-table-column label="商品" min-width="300">
@@ -74,7 +74,7 @@
           </template>
         </el-table-column>
         <el-table-column label="曝光" width="90" align="right">
-          <template #default="{ row }">{{ formatMetric(row.exposureNum) }}</template>
+          <template #default="{ row }"><span :title="metricTime(row.exposureCollectedAt)">{{ formatMetric(row.exposureNum) }}</span></template>
         </el-table-column>
         <el-table-column label="浏览" width="90" align="right">
           <template #default="{ row }"><span :title="metricTime(row.browseCollectedAt)">{{ formatMetric(row.browseCount) }}</span></template>
@@ -231,7 +231,7 @@
           <el-descriptions-item label="库存">{{ detailRow.quan }}</el-descriptions-item>
           <el-descriptions-item label="虚拟商品">{{ detailRow.is_virtual ? '是' : '否' }}</el-descriptions-item>
           <el-descriptions-item label="运费">¥{{ detailRow.freight || 0 }}</el-descriptions-item>
-          <el-descriptions-item label="曝光">{{ formatMetric(detailRow.exposureNum) }}</el-descriptions-item>
+          <el-descriptions-item label="曝光"><span :title="metricTime(detailRow.exposureCollectedAt)">{{ formatMetric(detailRow.exposureNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="浏览"><span :title="metricTime(detailRow.browseCollectedAt)">{{ formatMetric(detailRow.browseCount) }}</span></el-descriptions-item>
           <el-descriptions-item label="想要"><span :title="metricTime(detailRow.wantCollectedAt)">{{ formatMetric(detailRow.wantNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="发货配置">
