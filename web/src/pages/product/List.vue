@@ -44,7 +44,7 @@
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
       </div>
 
-      <p class="tip">曝光/浏览/询单/订单/金额/转化率来自闲鱼官方数据罗盘（近1天口径）；想要暂无官方数据源。「未采集」不等于 0。</p>
+      <p class="tip">曝光/浏览/询单/订单/金额/转化率来自闲鱼官方数据罗盘（近1天口径）。「未采集」不等于 0。</p>
       <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail" @selection-change="(s) => (selected = s)">
         <el-table-column type="selection" width="42" />
         <el-table-column label="商品" min-width="300">
@@ -78,9 +78,6 @@
         </el-table-column>
         <el-table-column label="浏览" width="90" align="right">
           <template #default="{ row }"><span :title="metricTime(row.browseCollectedAt)">{{ formatMetric(row.browseCount) }}</span></template>
-        </el-table-column>
-        <el-table-column label="想要" width="90" align="right">
-          <template #default="{ row }"><span :title="metricTime(row.wantCollectedAt)">{{ formatMetric(row.wantNum) }}</span></template>
         </el-table-column>
         <el-table-column label="询单" width="80" align="right">
           <template #default="{ row }"><span :title="metricTime(row.compassCollectedAt)">{{ formatMetric(row.chatUv) }}</span></template>
@@ -245,7 +242,6 @@
           <el-descriptions-item label="运费">¥{{ detailRow.freight || 0 }}</el-descriptions-item>
           <el-descriptions-item label="曝光"><span :title="metricTime(detailRow.exposureCollectedAt)">{{ formatMetric(detailRow.exposureNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="浏览"><span :title="metricTime(detailRow.browseCollectedAt)">{{ formatMetric(detailRow.browseCount) }}</span></el-descriptions-item>
-          <el-descriptions-item label="想要"><span :title="metricTime(detailRow.wantCollectedAt)">{{ formatMetric(detailRow.wantNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="询单人数"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.chatUv) }}</span></el-descriptions-item>
           <el-descriptions-item label="支付人数"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.payByrCnt) }}</span></el-descriptions-item>
           <el-descriptions-item label="支付订单"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.payOrdCnt) }}</span></el-descriptions-item>

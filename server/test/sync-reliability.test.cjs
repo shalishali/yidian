@@ -7,17 +7,17 @@ const { ProductService } = require('../dist/modules/product.module');
 
 test('product display hides legacy metrics and preserves a collected zero', () => {
   const service = new ProductService();
-  const row = { exposure: 950, browse: 110, wantNum: 7 };
+  const row = { exposure: 950, browse: 110 };
   assert.deepEqual(service.trafficStats(row), {
-    exposureNum: null, browseCount: null, wantNum: null,
-    exposureCollectedAt: null, browseCollectedAt: null, wantCollectedAt: null,
+    exposureNum: null, browseCount: null,
+    exposureCollectedAt: null, browseCollectedAt: null,
     chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
     rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
   });
   const stamp = '2026-11-28T18:00:00.000Z';
   assert.deepEqual(service.trafficStats({ ...row, browse: 0, browseCollectedAt: stamp }), {
-    exposureNum: null, browseCount: 0, wantNum: null,
-    exposureCollectedAt: null, browseCollectedAt: stamp, wantCollectedAt: null,
+    exposureNum: null, browseCount: 0,
+    exposureCollectedAt: null, browseCollectedAt: stamp,
     chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
     rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
   });

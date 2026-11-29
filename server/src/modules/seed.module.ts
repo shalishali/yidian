@@ -112,7 +112,7 @@ export class SeedService implements OnModuleInit {
         storeInfo: `${name}\n自动发货，拍下秒发！\n售后问题联系客服。`,
         cateId, address: [23, 274, 2728], price, quan, freight: 1, postage: 0,
         isVirtual: virtual, exposure: Math.floor(rnd() * 8000), browse: Math.floor(rnd() * 2500),
-        wantNum: Math.floor(rnd() * 600), itemStatus: 1, isShow: 1, minQty: 1,
+        itemStatus: 1, isShow: 1, minQty: 1,
         grouponPrice: opts.groupon ?? null, ...opts,
       } as any) as unknown as Product;
     const p1 = await this.productRepo.save(mkProduct('L1000000001', shops[0].zhanghu, '视频会员月卡 直充秒发', img1, '4011', 5.9, 999, 1));

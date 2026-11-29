@@ -126,10 +126,8 @@ export class ProductService {
     return {
       exposureNum: p.exposureCollectedAt ? p.exposure : null, // 官方数据罗盘 showPv 口径（近1天）
       browseCount: p.browseCollectedAt ? p.browse : null,
-      wantNum: p.wantCollectedAt ? p.wantNum : null,
       exposureCollectedAt: p.exposureCollectedAt ?? null,
       browseCollectedAt: p.browseCollectedAt ?? null,
-      wantCollectedAt: p.wantCollectedAt ?? null,
       // P2.1 罗盘成交指标（compassCollectedAt 为准，缺采集时间不展示）
       chatUv: p.compassCollectedAt ? p.chatUv ?? null : null,
       payByrCnt: p.compassCollectedAt ? p.payByrCnt ?? null : null,

@@ -89,12 +89,8 @@ export class Product {
   exposure: number;                  // 旧统计口径，不作为真实曝光展示
   @Column({ type: 'integer', default: 0 })
   browse: number;
-  @Column({ type: 'integer', default: 0 })
-  wantNum: number;
   @Column({ type: 'text', nullable: true })
   browseCollectedAt: string | null;
-  @Column({ type: 'text', nullable: true })
-  wantCollectedAt: string | null;
   /** 曝光采集时间（官方数据罗盘 showPv 口径） */
   @Column({ type: 'text', nullable: true })
   exposureCollectedAt: string | null;

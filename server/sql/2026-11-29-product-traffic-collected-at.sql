@@ -2,5 +2,4 @@
 -- Legacy counters remain untouched and are not considered verified.
 BEGIN TRANSACTION;
 ALTER TABLE "product" ADD COLUMN "browseCollectedAt" TEXT;
-ALTER TABLE "product" ADD COLUMN "wantCollectedAt" TEXT;
 COMMIT;

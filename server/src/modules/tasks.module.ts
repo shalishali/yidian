@@ -48,7 +48,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       pending_close: { count: 0, last_at: null, note: '全局待付款超时关单(auto_close_pending)' },
       stuck_order_alarm: { count: 0, last_at: null, note: '真实订单付款>2h未发货卡单告警' },
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
-      browse_stats: { count: 0, last_at: null, last_error: null, note: '通过 mtop 采集浏览和想要；不采集曝光' },
+      browse_stats: { count: 0, last_at: null, last_error: null, note: '官方数据罗盘采集曝光/浏览/成交指标(12h 一轮)' },
       netdisk_audit: { count: 0, last_at: null, last_error: null, note: '已发布商品 vs 网盘源文件对账(24h 一轮, 缺失即告警)' },
     },
   };
@@ -401,8 +401,8 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /* 8. 只采集接口返回且通过验证的浏览/想要整数；不把 viewCount 冒充曝光。
-   *    按50件分批，缺失或异常值不覆盖旧值。 */
+  /* 8. 官方数据罗盘采集: 曝光(showPv)/浏览(ipv)/成交指标, 按 itmId 去重+双扫;
+   *    缺失或异常值不覆盖旧值。 */
   /* 网盘对账: 调 xy /api/audit/netdisk, 已发布商品的网盘源文件缺失→红色告警;
      每日推送一条摘要(可看清 分区库存/已上架/主库 结构)。 */
   private async netdiskAudit() {

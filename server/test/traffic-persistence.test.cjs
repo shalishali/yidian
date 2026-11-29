@@ -14,10 +14,9 @@ test('legacy schema migration and compass collection preserve verified traffic a
   }).initialize();
   try {
     await db.query('ALTER TABLE product DROP COLUMN browseCollectedAt');
-    await db.query('ALTER TABLE product DROP COLUMN wantCollectedAt');
     await db.query('ALTER TABLE product DROP COLUMN exposureCollectedAt');
     const id = '10000001';
-    await db.query('INSERT INTO product (goodsId, exposure, browse, wantNum) VALUES (?, 950, 110, 7)', [id]);
+    await db.query('INSERT INTO product (goodsId, exposure, browse) VALUES (?, 950, 110)', [id]);
     db.driver.databaseConnection.exec(readFileSync(join(__dirname, '../sql/2026-11-29-product-traffic-collected-at.sql'), 'utf8'));
     db.driver.databaseConnection.exec(readFileSync(join(__dirname, '../sql/2026-11-29-product-exposure-collected-at.sql'), 'utf8'));
 
@@ -27,8 +26,8 @@ test('legacy schema migration and compass collection preserve verified traffic a
       const list = (await product.list({})).list[0];
       const detail = (await product.detail(id)).product;
       const pick = (o) => ({
-        exposureNum: o.exposureNum, browseCount: o.browseCount, wantNum: o.wantNum,
-        exposureCollectedAt: o.exposureCollectedAt, browseCollectedAt: o.browseCollectedAt, wantCollectedAt: o.wantCollectedAt,
+        exposureNum: o.exposureNum, browseCount: o.browseCount,
+        exposureCollectedAt: o.exposureCollectedAt, browseCollectedAt: o.browseCollectedAt,
         chatUv: o.chatUv, payByrCnt: o.payByrCnt, payOrdCnt: o.payOrdCnt, payAmt: o.payAmt, payUcvr: o.payUcvr,
         rfdOrdCnt: o.rfdOrdCnt, rfdAmt: o.rfdAmt, daysOnShelf: o.daysOnShelf, chnlCate: o.chnlCate,
         compassCollectedAt: o.compassCollectedAt,
@@ -37,13 +36,13 @@ test('legacy schema migration and compass collection preserve verified traffic a
       return pick(list);
     };
     assert.deepEqual(await readTraffic(), {
-      exposureNum: null, browseCount: null, wantNum: null,
-      exposureCollectedAt: null, browseCollectedAt: null, wantCollectedAt: null,
+      exposureNum: null, browseCount: null,
+      exposureCollectedAt: null, browseCollectedAt: null,
       chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
       rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
     });
 
-    // 官方数据罗盘采集：showPv→曝光、ipv→浏览；想要无来源保持未采集。
+    // 官方数据罗盘采集：showPv→曝光、ipv→浏览。
     // 重复 itmId(翻页漂移)只算一次。成交指标(chatUv/pay*/退款/上架天数/类目)同批落库。
     let compass = { ok: true, total: 1, pages: 2, list: [
       { itmId: id, showPv: '2294', ipv: 228, chatUv: 15, payByrCnt: 3, payOrdCnt: 14, payAmt: '1.40',
@@ -64,10 +63,8 @@ test('legacy schema migration and compass collection preserve verified traffic a
     const collected = await readTraffic();
     assert.equal(collected.exposureNum, 2294);
     assert.equal(collected.browseCount, 228);
-    assert.equal(collected.wantNum, null);
     assert.ok(Number.isFinite(Date.parse(collected.exposureCollectedAt)));
     assert.equal(collected.browseCollectedAt, collected.exposureCollectedAt);
-    assert.equal(collected.wantCollectedAt, null);
     assert.equal(collected.chatUv, 15);
     assert.equal(collected.payByrCnt, 3);
     assert.equal(collected.payOrdCnt, 14);
