@@ -134,6 +134,9 @@ export class PipelineService implements OnModuleInit {
     product.itemStatus = 1;
     product.isShow = 1;
     product.isVirtual = 1;
+    // 发布回包带 quantity(重发布链)时直接落库存, 不用等 10h 商品同步补(否则新行显示「已售罄」)
+    const quan = Number(body?.quantity);
+    if (Number.isFinite(quan) && quan > 0) product.quan = Math.floor(quan);
     if (carrySource && !product.sourceType) product.sourceType = carrySource; // 来源标记随旧商品继承
     await this.productRepo.save(product);
 

@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Query, Body, Injectable, Module, OnModuleInit, OnModuleDestroy,
+  Controller, Get, Post, Query, Body, Injectable, Module, OnModuleInit, OnModuleDestroy, HttpException,
 } from '@nestjs/common';
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
@@ -651,6 +651,31 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     return r;
   }
 
+  /** 批量重发布（多图升级）：逐件过 P0.4 来源门禁 → xy 批量任务（重提图+旧品售罄下架+重发+风控节奏）。 */
+  async republishBatch(goodsIds: string[]) {
+    const items: { id: string; executor: string; title: string }[] = [];
+    const skipped: { id: string; title: string; reason: string }[] = [];
+    for (const goodsId of goodsIds) {
+      const product = await this.productRepo.findOne({ where: { goodsId } });
+      try {
+        this.compliance.gateSources([{ idx: 0, title: product?.storeName || '', source: product?.sourceType ?? null }]);
+      } catch (e: any) {
+        skipped.push({ id: goodsId, title: product?.storeName || goodsId, reason: String(e?.message || e).slice(0, 80) });
+        continue;
+      }
+      const cfgRow = await this.cfgRepo.findOne({ where: { goodsId } });
+      // title 传给 xy 做档案反查: 当前 listing id 不在 items.json(老 mtop 商品/换代重发)时按标题对回首发参数
+      items.push({ id: goodsId, executor: cfgRow?.executor === 'yidian' ? 'yidian' : 'ydisks', title: product?.storeName || '' });
+    }
+    if (!items.length) {
+      throw new HttpException(`全部 ${goodsIds.length} 件被来源门禁拦下（未标注或非白名单来源）`, 400);
+    }
+    const r: any = await this.pan.callXy('post', '/api/republish/batch', { items }, 60_000);
+    await this.logs.add('流水线', `批量重发布排队 ${items.length} 件（跳过 ${skipped.length}）`, 1,
+      JSON.stringify(skipped.map((s) => `${s.title}:${s.reason}`)).slice(0, 300));
+    return { ...r, queued: items.length, skipped };
+  }
+
   /** 删除：Ydisks 本地 + yidian 档案（平台侧无 API，需闲鱼 App 手动删） */
   async deleteItem(goodsId: string) {
     const product = await this.productRepo.findOne({ where: { goodsId } });
@@ -772,6 +797,8 @@ export class YdisksController {
   release(@Body() b: any) { return this.svc.release(b?.goods_ids || []); }
   @Post('ydisks/republish')
   republish(@Body() b: any) { return this.svc.republish(String(b?.goods_id || ''), b?.patch || {}); }
+  @Post('ydisks/republish_batch')
+  republishBatch(@Body() b: any) { return this.svc.republishBatch((b?.goods_ids || []).map(String)); }
   @Post('ydisks/delete_item')
   deleteItem(@Body() b: any) { return this.svc.deleteItem(String(b?.goods_id || '')); }
   @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
