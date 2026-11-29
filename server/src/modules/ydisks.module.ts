@@ -684,8 +684,8 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   /* ============ mtop 轻量连接层（易店同款：网页登录态+私有接口，真实编辑/删除） ============ */
 
   mtopStatus() { return this.pan.callXy('get', '/api/mtop/status', undefined, 20_000); }
-  mtopLoginCheck() { return this.pan.callXy('get', '/api/mtop/login_check', undefined, 20_000); }
-  mtopLogin() { return this.pan.callXy('get', '/api/mtop/login', undefined, 90_000); }
+  mtopLoginCheck(probe?: string) { return this.pan.callXy('get', `/api/mtop/login_check${probe === '1' ? '?probe=1' : ''}`, undefined, 30_000); }
+  mtopLogin(force?: string) { return this.pan.callXy('get', `/api/mtop/login${force === '1' ? '?force=1' : ''}`, undefined, 90_000); }
   mtopCall(api: string, data: any, version = '1.0') {
     return this.pan.callXy('post', '/api/mtop/call', { api, data, version }, 30_000);
   }
@@ -777,9 +777,9 @@ export class YdisksController {
   @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
   // 扫码页专用: 免鉴权(登录页本身无token; 只暴露取码/查状态, 无数据风险)
   @Public()
-  @Get('ydisks/mtop/login_check') mtopLoginCheck() { return this.svc.mtopLoginCheck(); }
+  @Get('ydisks/mtop/login_check') mtopLoginCheck(@Query('probe') probe?: string) { return this.svc.mtopLoginCheck(probe); }
   @Public()
-  @Get('ydisks/mtop/login') mtopLogin() { return this.svc.mtopLogin(); }
+  @Get('ydisks/mtop/login') mtopLogin(@Query('force') force?: string) { return this.svc.mtopLogin(force); }
   @Post('ydisks/mtop/call') mtopCall(@Body() b: any) { return this.svc.mtopCall(String(b?.api || ''), b?.data || {}, b?.version || '1.0'); }
   @Post('ydisks/delete_item_real') deleteItemReal(@Body() b: any) { return this.svc.deleteItemReal(String(b?.goods_id || '')); }
   @Post('ydisks/rate_now')

@@ -23,9 +23,11 @@
   <h2>闲鱼网页会话登录</h2>
   <div class="sub">二维码自动刷新（永远有效）· 手机闲鱼 App 扫码 → 点「确认登录」</div>
   <div id="qr"><div style="color:#9A9EB8;font-size:14px;">生成二维码中…</div></div>
-  <div style="margin-top:12px;"><button id="rebtn" style="padding:8px 22px;border:1px solid #6C5CE7;background:#fff;color:#6C5CE7;border-radius:8px;font-size:14px;cursor:pointer;">换一个新码</button></div>
+  <div style="margin-top:12px;"><button id="rebtn" style="padding:8px 22px;border:1px solid #6C5CE7;background:#fff;color:#6C5CE7;border-radius:8px;font-size:14px;cursor:pointer;">换一个新码</button>
+  <button id="forcebtn" style="padding:8px 22px;border:1px solid #F56C6C;background:#fff;color:#F56C6C;border-radius:8px;font-size:14px;cursor:pointer;margin-left:8px;">强制重登</button></div>
   <div class="cd" style="display:none">换新码 <b id="cd">15</b>s</div>
   <div class="err" id="err"></div>
+  <div class="warn" id="warn" style="display:none;margin-top:20px;padding:14px;background:#FDF6EC;border-radius:12px;color:#E6A23C;font-size:14px;font-weight:600;line-height:1.6;"></div>
   <div class="ok" id="ok">✓ 登录成功！网页会话已恢复，可以关闭此页</div>
   <div class="tip"><b>操作：</b> 打开闲鱼 App「扫一扫」→ 对准上方二维码 → 手机上点「确认登录」→ 本页自动检测成功。</div>
 </div>
@@ -40,9 +42,11 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 <script>
 (function () {
   // v2: 免token(端点已@Public) + 渲染库内嵌(不依赖jsdelivr CDN) + 协议直取codeContent本地渲染
+  // v5: 真验证——"✓ 登录成功"只会在页面会话实测通过(mtop user.page.nav)后显示。
+  //     Node token 活但页面 cookie 死 = 假绿陷阱(2026-11-29 用户被误导"已登录"但编辑/统计全挂)。
   var cdEl = document.getElementById('cd'), errEl = document.getElementById('err');
-  var qrEl = document.getElementById('qr'), okEl = document.getElementById('ok');
-  var timer = null, cdTimer = null, stopped = false;
+  var qrEl = document.getElementById('qr'), okEl = document.getElementById('ok'), warnEl = document.getElementById('warn');
+  var timer = null, cdTimer = null, stopped = false, probeBusy = false, lastState = null, lastProbeAt = 0;
   function api(path) {
     return fetch('/adminapi' + path).then(function (r) { return r.json(); }).then(function (b) {
       if (b && typeof b === 'object' && 'status' in b) {
@@ -51,6 +55,33 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
       }
       return b;
     });
+  }
+  function showOk(msg) {
+    stopped = true;
+    clearInterval(timer); clearInterval(cdTimer); clearInterval(watchTimer);
+    document.title = '✅ 登录成功';
+    okEl.textContent = msg || '✓ 登录成功！网页会话已恢复，可以关闭此页';
+    okEl.style.display = 'block';
+    warnEl.style.display = 'none';
+    qrEl.innerHTML = '<div style="font-size:48px;">✅</div>';
+    cdEl.textContent = '—';
+  }
+  function showWarn(msg) {
+    warnEl.innerHTML = msg;
+    warnEl.style.display = 'block';
+  }
+  // 真验证: Node token 成功后必须页面会话实测通过才算成功
+  function verifyProbe() {
+    if (probeBusy || stopped) return;
+    probeBusy = true; lastProbeAt = Date.now();
+    api('/ydisks/mtop/login_check?probe=1').then(function (d) {
+      probeBusy = false;
+      if (stopped) return;
+      if (d && d.state === 'SUCCESS' && d.page_login) { showOk('✓ 登录成功（页面会话已实测可用），可以关闭此页'); return; }
+      if (d && d.state === 'PAGE_DEAD') {
+        showWarn('⚠ ' + (d.hint || 'Node token 有效但页面会话已失效') + '<br>请点下方红色「强制重登」按钮 → 重新扫码');
+      }
+    }).catch(function () { probeBusy = false; lastProbeAt = Date.now(); });
   }
   function render(code) {
     try {
@@ -77,20 +108,38 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
   function watch() {
     if (stopped) return;
     api('/ydisks/mtop/login_check').then(function (d) {
-      if (d && d.state === 'SUCCESS') {
-        stopped = true;
-        clearInterval(timer); clearInterval(cdTimer); clearInterval(watchTimer);
-        document.title = '✅ 登录成功';
-        okEl.style.display = 'block';
-        qrEl.innerHTML = '<div style="font-size:48px;">✅</div>';
-        cdEl.textContent = '—';
+      var st = d && d.state;
+      if (st === 'SUCCESS') {
+        // v5: token 成功 ≠ 页面会话成功, 先实测再宣告。
+        // 探测节流: 状态翻转立即探; 持续 SUCCESS 未验证则每 20s 复探(用户扫码后 20s 内确认)
+        if (st !== lastState || Date.now() - lastProbeAt > 20000) verifyProbe();
+      } else if (st === 'PAGE_DEAD') {
+        showWarn('⚠ ' + (d.hint || '页面会话已失效') + '<br>请点下方红色「强制重登」按钮 → 重新扫码');
       }
+      lastState = st;
     }).catch(function () {});
   }
   var watchTimer = setInterval(watch, 3000);
-  refresh();   // v3: 只在打开页面时取一次码——定时重取会重开弹窗作废当前码(15s自杀bug),
-               // 码过期时点下方按钮或刷新页面重取
+  // v5: 页面打开先真验证一次——已登录(页面健康)直接显示✓; PAGE_DEAD 则提示强制重登
+  api('/ydisks/mtop/login_check?probe=1').then(function (d) {
+    if (stopped) return;
+    if (d && d.state === 'SUCCESS' && d.page_login) { showOk('✓ 已登录（页面会话健康），可以关闭此页'); return; }
+    if (d && d.state === 'PAGE_DEAD') {
+      showWarn('⚠ ' + (d.hint || 'Node token 有效但页面会话已失效') + '<br>请点下方红色「强制重登」按钮 → 重新扫码');
+    }
+    refresh();
+  }).catch(function (e) { errEl.textContent = String(e.message || e).slice(0, 80); refresh(); });
   document.getElementById('rebtn').addEventListener('click', refresh);
+  // v4: 强制重登——页面显示"已登录"但真实编辑/统计报"页面会话失效"时用。
+  // 清空旧会话 cookies 重走完整扫码流程, 扫完页面会话+token 全部重建。
+  document.getElementById('forcebtn').addEventListener('click', function () {
+    errEl.textContent = '正在清除旧会话…';
+    warnEl.style.display = 'none';
+    api('/ydisks/mtop/login?force=1').then(function (d) {
+      if (d && d.codeContent) { render(d.codeContent); }
+      else { errEl.textContent = '已触发强制重登（如未出码请刷新页面）'; refresh(); }
+    }).catch(function (e) { errEl.textContent = String(e.message || e).slice(0, 80); });
+  });
 })();
 </script>
 </body>
