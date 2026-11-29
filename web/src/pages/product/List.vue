@@ -39,6 +39,8 @@
           <el-select v-model="batchSource" placeholder="批量标注来源" style="width:230px" @change="batchSetSource">
             <el-option v-for="(label, key) in sourceTypes" :key="key" :label="label" :value="key" />
           </el-select>
+          <el-button :icon="Refresh" :loading="batchRepublishing" @click="batchRepublish">🔁 重发多图</el-button>
+          <el-button :icon="Picture" :loading="inplaceImaging" @click="inplaceImage">🖼 原地换图</el-button>
         </template>
         <div class="grow"></div>
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
@@ -277,7 +279,7 @@
 
 <script setup>
 import { reactive, ref, onMounted } from 'vue';
-import { Search, Plus, Refresh } from '@element-plus/icons-vue';
+import { Search, Plus, Refresh, Picture } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import http from '../../api';
 import DeliveryDrawer from './DeliveryDrawer.vue';
@@ -327,6 +329,68 @@ async function batchSetSource(v) {
   } catch (e) {
     ElMessage.error('标注失败：' + String(e?.message || e).slice(0, 100));
   } finally { batchSource.value = ''; }
+}
+
+// 批量重发布（多图升级）: 旧品售罄下架→网盘重提 PDF 商品图→重发新 listing（带新规则）
+const batchRepublishing = ref(false);
+async function batchRepublish() {
+  const rows = selected.value.filter((r) => r.goods_id && String(r.goods_id).match(/^\d{6,}$/));
+  if (!rows.length) {
+    ElMessage.warning('所选商品没有真实闲鱼 item（本地演示/草稿无法重发布）');
+    return;
+  }
+  const ids = rows.map((r) => r.goods_id);
+  try {
+    await ElMessageBox.confirm(
+      `将 ${ids.length} 个商品批量重发布（多图升级）：\n\n` +
+      '① 旧品在闲鱼先「售罄式下架」（买家无法购买，防双在售）\n' +
+      '② 自动从网盘源重提 PDF 商品图（替换旧单图）\n' +
+      '③ 以原内容重发新 listing（自动发货规则自动重建）\n\n' +
+      '按风控节奏排队执行（当前约 30-45 分钟/件、只在发布窗口内发、受日限约束）——297 件全量约需 12 天跑完。进度看 xy 控制台「任务」。',
+      '批量重发布（多图升级）',
+      { confirmButtonText: '开始重发', cancelButtonText: '取消', type: 'warning' },
+    );
+  } catch { return; }
+  batchRepublishing.value = true;
+  try {
+    const r = await http.post('/ydisks/republish_batch', { goods_ids: ids });
+    const parts = [`已排队 ${r.queued || ids.length} 件`];
+    if (r.skipped?.length) parts.push(`${r.skipped.length} 件被来源门禁拦下`);
+    ElMessage.success(parts.join('，') + '——进度请看 xy 控制台「任务」面板');
+  } catch (e) {
+    ElMessage.error('批量重发失败：' + String(e?.message || e).slice(0, 160));
+  } finally { batchRepublishing.value = false; }
+}
+
+// 原地换图: 不重发新链接, 上传新图到闲鱼 CDN 后 mtop edit 原地替换 —— 保 item_id/销量/想要/上架天数
+const inplaceImaging = ref(false);
+async function inplaceImage() {
+  const rows = selected.value.filter((r) => r.goods_id && String(r.goods_id).match(/^\d{6,}$/));
+  if (!rows.length) {
+    ElMessage.warning('所选商品没有真实闲鱼 item（本地演示/草稿无法换图）');
+    return;
+  }
+  const ids = rows.map((r) => r.goods_id);
+  try {
+    await ElMessageBox.confirm(
+      `将 ${ids.length} 个商品「原地换图」：\n\n` +
+      '· 不下架、不重发新链接 —— item_id / 销量 / 想要 / 上架天数全部保留\n' +
+      '· 自动从网盘源重提 PDF 商品图 → 上传闲鱼 → 原地替换旧图\n' +
+      '· 需要 mtop 扫码会话（失效会自动暂停）\n\n' +
+      '约 10-15 分钟/件排队执行（只在发布窗口内换）。进度看 xy 控制台「任务」。',
+      '原地换图（保链接保销量）',
+      { confirmButtonText: '开始换图', cancelButtonText: '取消', type: 'info' },
+    );
+  } catch { return; }
+  inplaceImaging.value = true;
+  try {
+    const r = await http.post('/ydisks/republish_batch', { goods_ids: ids, in_place: true });
+    const parts = [`已排队 ${r.queued || ids.length} 件`];
+    if (r.skipped?.length) parts.push(`${r.skipped.length} 件被来源门禁拦下`);
+    ElMessage.success(parts.join('，') + '——进度请看 xy 控制台「任务」面板');
+  } catch (e) {
+    ElMessage.error('原地换图排队失败：' + String(e?.message || e).slice(0, 160));
+  } finally { inplaceImaging.value = false; }
 }
 
 // 商品详情抽屉

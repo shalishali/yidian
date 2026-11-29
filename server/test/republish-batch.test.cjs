@@ -72,3 +72,31 @@ test('republishBatch: all blocked → HttpException 400, xy not called', async (
     assert.equal(xyCalled, 0);
   } finally { await db.destroy(); }
 });
+
+test('republishBatch: in_place=true 透传给 xy（原地换图模式）', async () => {
+  const db = await new DataSource({
+    type: 'better-sqlite3', database: ':memory:',
+    entities: [Product, DeliveryConfig], synchronize: true,
+  }).initialize();
+  try {
+    const products = db.getRepository(Product);
+    const cfgs = db.getRepository(DeliveryConfig);
+    await products.insert({ goodsId: '9000000000301', storeName: '甲·原地', sourceType: 'self_scan' });
+    const calls = [];
+    const pan = { callXy: async (method, path, body) => { calls.push({ method, path, body }); return { task_id: 't-2', count: 1 }; } };
+    const logCalls = [];
+    const svc = new YdisksService(null, products, cfgs, null, pan, { add: async (m, a, ok, d) => { logCalls.push({ m, a, ok, d }); } }, null, null, new ComplianceService(null));
+    const r = await svc.republishBatch(['9000000000301'], true);
+    assert.equal(r.queued, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.in_place, true);
+    assert.deepEqual(calls[0].body.items, [{ id: '9000000000301', executor: 'ydisks', title: '甲·原地' }]);
+    assert.ok(logCalls[0].a.includes('原地换图'));
+    // 默认(false)不带原地标记
+    const calls2 = [];
+    const pan2 = { callXy: async (method, path, body) => { calls2.push({ body }); return { task_id: 't-3' }; } };
+    const svc2 = new YdisksService(null, products, cfgs, null, pan2, { add: async () => {} }, null, null, new ComplianceService(null));
+    await svc2.republishBatch(['9000000000301']);
+    assert.equal(calls2[0].body.in_place, false);
+  } finally { await db.destroy(); }
+});

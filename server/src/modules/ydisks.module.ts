@@ -653,8 +653,10 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     return r;
   }
 
-  /** 批量重发布（多图升级）：逐件过 P0.4 来源门禁 → xy 批量任务（重提图+旧品售罄下架+重发+风控节奏）。 */
-  async republishBatch(goodsIds: string[]) {
+  /** 批量重发布（多图升级）：逐件过 P0.4 来源门禁 → xy 批量任务（重提图+旧品售罄下架+重发+风控节奏）。
+   *  in_place=true 时走「原地换图」：不下架不重发，上传新图到闲鱼 CDN 后 mtop edit 原地替换
+   *  imageInfoDOList——item_id/销量/想要/上架天数全保留。 */
+  async republishBatch(goodsIds: string[], inPlace = false) {
     const items: { id: string; executor: string; title: string }[] = [];
     const skipped: { id: string; title: string; reason: string }[] = [];
     for (const goodsId of goodsIds) {
@@ -672,8 +674,8 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     if (!items.length) {
       throw new HttpException(`全部 ${goodsIds.length} 件被来源门禁拦下（未标注或非白名单来源）`, 400);
     }
-    const r: any = await this.pan.callXy('post', '/api/republish/batch', { items }, 60_000);
-    await this.logs.add('流水线', `批量重发布排队 ${items.length} 件（跳过 ${skipped.length}）`, 1,
+    const r: any = await this.pan.callXy('post', '/api/republish/batch', { items, in_place: inPlace }, 60_000);
+    await this.logs.add('流水线', `${inPlace ? '原地换图' : '批量重发布'}排队 ${items.length} 件（跳过 ${skipped.length}）`, 1,
       JSON.stringify(skipped.map((s) => `${s.title}:${s.reason}`)).slice(0, 300));
     return { ...r, queued: items.length, skipped };
   }
@@ -800,7 +802,7 @@ export class YdisksController {
   @Post('ydisks/republish')
   republish(@Body() b: any) { return this.svc.republish(String(b?.goods_id || ''), b?.patch || {}); }
   @Post('ydisks/republish_batch')
-  republishBatch(@Body() b: any) { return this.svc.republishBatch((b?.goods_ids || []).map(String)); }
+  republishBatch(@Body() b: any) { return this.svc.republishBatch((b?.goods_ids || []).map(String), !!b?.in_place); }
   @Post('ydisks/delete_item')
   deleteItem(@Body() b: any) { return this.svc.deleteItem(String(b?.goods_id || '')); }
   @Get('ydisks/mtop/status') mtopStatus() { return this.svc.mtopStatus(); }
