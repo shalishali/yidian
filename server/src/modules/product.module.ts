@@ -380,20 +380,99 @@ export class ProductService {
   async polishing(goodsId: string) {
     const p = await this.productRepo.findOne({ where: { goodsId } });
     if (!p) throw new HttpException('商品不存在', HttpStatus.BAD_REQUEST);
+    // 真实擦亮（mtop.taobao.idle.item.polish，与每日自动擦亮同通道）
+    let ret = '';
+    try {
+      const r: any = await this.pan.callXy('post', '/api/mtop/call', {
+        api: 'mtop.taobao.idle.item.polish', data: { itemId: goodsId }, version: '1.0',
+      }, 30_000);
+      ret = String((r?.ret || [])[0] || r?.error || '');
+    } catch (e: any) { ret = String(e?.message || e); }
+    const ok = ret.includes('SUCCESS') || ret.includes('ALREADY');
+    p.lastPolishDate = new Date().toISOString().slice(0, 10);
     p.updatedAt = new Date();
     await this.productRepo.save(p);
-    await this.logs.add('商品', `手动擦亮「${p.storeName}」`, 1, `goods_id=${goodsId}`);
-    return '擦亮成功，商品已置顶';
+    await this.logs.add('商品', `手动擦亮「${p.storeName}」${ok ? '（真实）' : '失败：' + ret.slice(0, 60)}`, ok ? 1 : 0, `goods_id=${goodsId}`);
+    if (!ok) throw new HttpException(ret.includes('NOT_LOGIN') || ret.includes('SESSION') ? 'mtop 通道离线——请到「店铺管理」页扫码后再擦亮' : `擦亮失败：${ret.slice(0, 80)}`, HttpStatus.BAD_REQUEST);
+    return '擦亮成功，商品已置顶（真实）';
   }
 
   async toggleShelf(goodsId: string, on: boolean) {
     const p = await this.productRepo.findOne({ where: { goodsId } });
     if (!p) throw new HttpException('商品不存在', HttpStatus.BAD_REQUEST);
+    // 真实上下架（mtop 页面内编辑库存）: 下架=库存 0(售罄式, 买家立即无法购买, 可逆); 上架=恢复库存
+    const qty = on ? (p.quan > 0 ? p.quan : 999) : 0;
+    const edit = await this.mtopEdit([goodsId], { quantity: qty });
+    const e = edit?.edits?.[0];
+    if (!e?.ok) throw new HttpException(this.mtopEditErr(edit, on), HttpStatus.BAD_REQUEST);
     p.itemStatus = on ? 1 : 0;
     p.isShow = on ? 1 : 0;
+    p.quan = qty;
     await this.productRepo.save(p);
-    await this.logs.add('商品', `${on ? '上架' : '下架'}「${p.storeName}」`, 1, `goods_id=${goodsId}`);
-    return on ? '已上架' : '已下架';
+    await this.logs.add('商品', `${on ? '上架' : '下架'}「${p.storeName}」（真实：库存→${qty}）`, 1,
+      `goods_id=${goodsId} mtop_ret=${String(e.ret || '').slice(0, 60)}`);
+    return { ok: true, real: true, quantity: qty, note: on ? '已在闲鱼恢复可购' : '已在闲鱼售罄下架（买家无法购买）' };
+  }
+
+  /** 原地真实改价/改库存（mtop 页面内 editDetail→edit; 价格按现值自校准只动价格字段） */
+  async realEdit(goodsId: string, quantity: any, price: any) {
+    const p = await this.productRepo.findOne({ where: { goodsId } });
+    if (!p) throw new HttpException('商品不存在', HttpStatus.BAD_REQUEST);
+    if (quantity == null && price == null) throw new HttpException('请提供要修改的价格或库存', HttpStatus.BAD_REQUEST);
+    const patch: any = {};
+    if (quantity != null) {
+      const q = Number(quantity);
+      if (!Number.isInteger(q) || q < 0 || q > 99999) throw new HttpException('库存需为 0-99999 的整数', HttpStatus.BAD_REQUEST);
+      patch.quantity = q;
+    }
+    if (price != null) {
+      const v = Number(price);
+      if (!(v > 0) || v > 100000) throw new HttpException('价格需为大于 0 的数值', HttpStatus.BAD_REQUEST);
+      if (!(p.price > 0)) throw new HttpException('本地无现价记录，无法安全改价（现价用于字段自校准）', HttpStatus.BAD_REQUEST);
+      patch.price_yuan = Math.round(v * 100) / 100;
+      patch.cur_price_yuan = p.price;
+    }
+    const edit = await this.mtopEdit([goodsId], patch);
+    const e = edit?.edits?.[0];
+    if (!e?.ok) throw new HttpException(this.mtopEditErr(edit, true), HttpStatus.BAD_REQUEST);
+    if (quantity != null) p.quan = Number(quantity);
+    if (price != null) p.price = Number(price);
+    p.updatedAt = new Date();
+    await this.productRepo.save(p);
+    await this.logs.add('商品', `原地改价/库存「${p.storeName}」`, 1,
+      `goods_id=${goodsId} 库存→${quantity == null ? '不变' : quantity} 价格→${price == null ? '不变' : '¥' + patch.price_yuan} price_fields=${e.price_fields || 0}`);
+    return { ok: true, real: true, quantity: quantity == null ? p.quan : Number(quantity), price: patch.price_yuan, price_fields: e.price_fields || 0, price_paths: e.price_paths || [] };
+  }
+
+  /** mtop 页面内批量编辑的统一出口（经 xy 代理到 agent /pagejob_edit） */
+  private async mtopEdit(items: string[], patch: any) {
+    try {
+      return await this.pan.callXy('post', '/api/mtop/pagejob_edit', { items, ...patch }, 120_000);
+    } catch (e: any) {
+      return { error: String(e?.message || e).slice(0, 160) };
+    }
+  }
+
+  private mtopEditErr(edit: any, on: boolean): string {
+    if (edit?.error && /ECONNREFUSED|timed? ?out|timeout|ETIMEDOUT|offline|fetch failed|502|503/i.test(String(edit.error))) {
+      return 'mtop 通道离线——请到「店铺管理」页扫码登录 mtop 后再操作真实上下架';
+    }
+    if (edit?.error) return `mtop 通道异常：${String(edit.error).slice(0, 110)}`;
+    const errs: string[] = edit?.errors || [];
+    const ret: string = String(edit?.edits?.[0]?.ret || errs.join(';') || '未知错误');
+    if (/SESSION_EXPIRED|NOT_LOGIN|FAIL_SYS_USER_VALIDATE|RGV587/i.test(ret)) {
+      return `mtop 登录态失效/被风控（${ret.slice(0, 50)}）——请到「店铺管理」页重新扫码`;
+    }
+    if (/ERR:\[/i.test(ret) || /editDetail:ERR/i.test(errs.join(';'))) {
+      return 'mtop 页面会话已失效（token 在但页面 cookie 过期）——请到「店铺管理」页重新扫码后再试';
+    }
+    if (/editDetail/i.test(ret) && !on) {
+      return '该商品在闲鱼已不可编辑（可能已下架/被平台移除）——平台侧无需下架；如需重新上架请用「编辑重发布」';
+    }
+    if (/editDetail/i.test(ret) && on) {
+      return '该商品已不在闲鱼（可能被平台移除/删除）——请用「编辑重发布」重新上架';
+    }
+    return `平台操作失败：${ret.slice(0, 90)}`;
   }
 
   /** P0.4 批量标注库存来源（白名单外来源在发布/重发布时被 gate 拦截） */
@@ -448,6 +527,9 @@ export class ProductController {
 
   @Post('product/product/off_shelf/:goodsId')
   offShelf(@Param('goodsId') id: string) { return this.svc.toggleShelf(id, false); }
+
+  @Post('product/product/real_edit')
+  realEdit(@Body() b: any) { return this.svc.realEdit(String(b?.goods_id || ''), b?.quantity ?? null, b?.price ?? null); }
 
   @Get('product/productedit/:goodsId')
   editInfo(@Param('goodsId') id: string) { return this.svc.editInfo(id); }

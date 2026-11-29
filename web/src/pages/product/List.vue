@@ -131,6 +131,7 @@
                     <el-dropdown-item command="polishing">擦亮</el-dropdown-item>
                     <el-dropdown-item v-if="row.itemStatus === 1" command="off">下架</el-dropdown-item>
                     <el-dropdown-item v-else command="on">上架</el-dropdown-item>
+                    <el-dropdown-item command="editreal">改价/库存（原地同步闲鱼）</el-dropdown-item>
                     <el-dropdown-item command="delete" divided style="color:#F56C6C;">删除</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
@@ -168,6 +169,24 @@
       <template #footer>
         <el-button @click="grouponVisible = false">取消</el-button>
         <el-button type="primary" :loading="grouponSaving" @click="saveGroupon">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 原地改价/库存弹窗（真实同步闲鱼） -->
+    <el-dialog v-model="editRealVisible" title="改价 / 改库存（原地同步闲鱼）" width="440px">
+      <el-alert type="info" :closable="false" style="margin-bottom:14px;"
+        title="直接修改当前闲鱼在售商品的现价与库存，不重发新链接。价格按现价自校准，不会误伤其他字段。需要 mtop 已登录。" />
+      <div style="margin-bottom:12px;">
+        <div style="font-size:12px;color:#9A9EB8;margin-bottom:4px;">价格（元）</div>
+        <el-input-number v-model="editRealForm.price" :min="0.01" :precision="2" :step="1" style="width:100%" />
+      </div>
+      <div>
+        <div style="font-size:12px;color:#9A9EB8;margin-bottom:4px;">库存（0 = 售罄式下架）</div>
+        <el-input-number v-model="editRealForm.quantity" :min="0" :max="99999" :step="1" style="width:100%" />
+      </div>
+      <template #footer>
+        <el-button @click="editRealVisible = false">取消</el-button>
+        <el-button type="primary" :loading="editRealSaving" @click="saveEditReal">同步到闲鱼</el-button>
       </template>
     </el-dialog>
 
@@ -312,6 +331,10 @@ async function showDetail(row, _col, event) {
 const grouponVisible = ref(false);
 const grouponSaving = ref(false);
 const grouponPrice = ref(null);
+const editRealVisible = ref(false);
+const editRealSaving = ref(false);
+const editRealForm = reactive({ price: null, quantity: null });
+let editRealGoods = null;
 let grouponGoods = null;
 const deliveryRef = ref();
 
@@ -361,17 +384,40 @@ async function onMore(cmd, row) {
     grouponVisible.value = true;
   } else if (cmd === 'polishing') {
     await http.post(`/product/product/polishing/${row.goods_id}`);
-    ElMessage.success('已擦亮置顶');
+    ElMessage.success('已擦亮置顶（真实）');
   } else if (cmd === 'off') {
-    await http.post(`/product/product/off_shelf/${row.goods_id}`);
-    ElMessage.success('已下架'); refresh();
+    const r = await http.post(`/product/product/off_shelf/${row.goods_id}`);
+    ElMessage.success(r?.note || '已在闲鱼售罄下架（买家无法购买，可随时恢复）');
+    refresh();
   } else if (cmd === 'on') {
-    await http.post(`/product/product/on_shelf/${row.goods_id}`);
-    ElMessage.success('已上架'); refresh();
+    const r = await http.post(`/product/product/on_shelf/${row.goods_id}`);
+    ElMessage.success(r?.note || '已在闲鱼恢复可购');
+    refresh();
+  } else if (cmd === 'editreal') {
+    editRealGoods = row;
+    editRealForm.price = row.price;
+    editRealForm.quantity = row.quan;
+    editRealVisible.value = true;
   } else if (cmd === 'delete') {
     await ElMessageBox.confirm(`确定删除「${row.store_name}」？发货配置将一并删除`, '删除商品', { type: 'warning' });
     await http.delete(`/product/product/delete/${row.goods_id}/delete`);
     ElMessage.success('已删除'); refresh();
+  }
+}
+
+async function saveEditReal() {
+  editRealSaving.value = true;
+  try {
+    const r = await http.post('/product/product/real_edit', {
+      goods_id: editRealGoods.goods_id,
+      price: editRealForm.price,
+      quantity: editRealForm.quantity,
+    });
+    ElMessage.success(`已真实修改：库存→${r.quantity ?? '不变'} 价格→¥${r.price ?? '不变'}（改了 ${r.price_fields || 0} 个价格字段）`);
+    editRealVisible.value = false;
+    refresh();
+  } finally {
+    editRealSaving.value = false;
   }
 }
 
