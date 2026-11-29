@@ -105,6 +105,7 @@ export class PipelineService implements OnModuleInit {
         if (oldP.itemStatus === 1) {
           oldP.itemStatus = 0;
           oldP.isShow = 0;
+          oldP.quan = 0; // 平台侧已被售罄下架(库存→0)；同步复活守卫靠 quan=0 识别
           await this.productRepo.save(oldP);
           await this.logs.add('流水线', `售罄重发：旧商品「${oldP.storeName}」已下架`, 1, `${oldItemId} → ${itemId}`);
         }

@@ -206,6 +206,18 @@ test('engine refresh reactivates a row previously marked off in yidian', async (
   assert.equal(rows.get('10000002').itemStatus, 1, '权威名单里在售 → 重新激活');
 });
 
+test('sold-out off-shelf (quan=0) rows are not resurrected by sync', async () => {
+  const { service, rows } = itemFixture(null, [], [
+    { item_id: '10000001' }, { item_id: '10000002' },
+  ], { accounts: ['ACC1'], refresh: { success: true, total_count: 2 } });
+  // 售罄式下架产物: 平台 listing 以售罄态留在在售名单, 但库存已清零
+  rows.get('10000002').itemStatus = 0;
+  rows.get('10000002').quan = 0;
+  await service.syncItems();
+  assert.equal(rows.get('10000002').itemStatus, 0, 'quan=0 的下架行不复活（售罄式下架保持）');
+  assert.equal(rows.get('10000001').itemStatus, 1, '有库存的行照常在售');
+});
+
 test('empty or failed engine refresh keeps conservative fallback', async () => {
   for (const refresh of [{ success: true, total_count: 0 }, { success: false }]) {
     const { service, calls, rows } = itemFixture(null, [], [{ item_id: '10000001' }],

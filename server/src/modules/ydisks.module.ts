@@ -430,7 +430,9 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         if (price > 0) p.price = price;
         // 权威名单（引擎平台刷新）里的商品都在闲鱼真实在售：重新激活曾被误标的下架行；
         // 引擎目录可能过期：mtop/未刷新回退源不把已下架商品重新标为在售。
-        if (engineAuthoritative || !existing) { p.itemStatus = 1; p.isShow = 1; }
+        // quan=0 的已下架行不复活：那是「售罄式下架」的产物（真实编辑库存→0，
+        // 平台侧 listing 以售罄状态仍留在在售名单里，但买家已无法购买）。
+        if ((engineAuthoritative && p.quan !== 0) || !existing) { p.itemStatus = 1; p.isShow = 1; }
         p.isVirtual = 1;
         // 新商品默认开自动擦亮（轮换 3 个时段防风控）
         if (!existing) {
