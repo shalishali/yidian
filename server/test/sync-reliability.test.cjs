@@ -11,13 +11,21 @@ test('product display hides legacy metrics and preserves a collected zero', () =
   assert.deepEqual(service.trafficStats(row), {
     exposureNum: null, browseCount: null, wantNum: null,
     exposureCollectedAt: null, browseCollectedAt: null, wantCollectedAt: null,
+    chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
+    rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
   });
   const stamp = '2026-11-28T18:00:00.000Z';
   assert.deepEqual(service.trafficStats({ ...row, browse: 0, browseCollectedAt: stamp }), {
     exposureNum: null, browseCount: 0, wantNum: null,
     exposureCollectedAt: null, browseCollectedAt: stamp, wantCollectedAt: null,
+    chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
+    rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
   });
   assert.equal(service.trafficStats({ ...row, exposure: 0, exposureCollectedAt: stamp }).exposureNum, 0);
+  // 罗盘成交指标：采集时间存在才展示（含采集到的 0）。
+  assert.deepEqual(service.trafficStats({ ...row, payOrdCnt: 0, payAmt: 0, compassCollectedAt: stamp }),
+    { ...service.trafficStats(row), payOrdCnt: 0, payAmt: 0, compassCollectedAt: stamp });
+  assert.equal(service.trafficStats({ ...row, payOrdCnt: 3 }).payOrdCnt, null);
 });
 
 function itemFixture(snapshot, rules, engineRows = [], opts = {}) {
@@ -131,8 +139,10 @@ function browseFixture(compass, probe = { state: 'SUCCESS', page_login: true }) 
 
 test('compass statistics accept zero, reject negative/malformed, and ignore offline items', async () => {
   const { service, writes, status } = browseFixture({ ok: true, list: [
-    { itmId: '10000001', showPv: 0, ipv: '228' },
-    { itmId: '10000002', showPv: -5, ipv: 'bad' },
+    { itmId: '10000001', showPv: 0, ipv: '228', chatUv: 3, payByrCnt: '3', payOrdCnt: 3,
+      payAmt: '1.40', ipvPayUcvr: '27.27%', crtRfdOrdCnt: 0, crtRfdAmt: '0.00',
+      daysOnShelf: 21, chnlCateIndustryName: '图书期刊', chnlCateLevel2Name: '图书期刊' },
+    { itmId: '10000002', showPv: -5, ipv: 'bad', payAmt: 'x', payUcvr: 'abc', crtRfdOrdCnt: -1 },
     { itmId: '10000003', showPv: 12, ipv: 4 },
   ] });
   await service.browseStats();
@@ -141,6 +151,17 @@ test('compass statistics accept zero, reject negative/malformed, and ignore offl
   assert.equal(writes[0][1].exposure, 0);
   assert.equal(writes[0][1].browse, 228);
   assert.match(writes[0][1].exposureCollectedAt, /^\d{4}-\d\d-\d\dT/);
+  // 成交指标：字符串数字/金额/转化率/类目归一全部落库；重复段名去重。
+  assert.equal(writes[0][1].chatUv, 3);
+  assert.equal(writes[0][1].payByrCnt, 3);
+  assert.equal(writes[0][1].payOrdCnt, 3);
+  assert.equal(writes[0][1].payAmt, 1.4);
+  assert.equal(writes[0][1].payUcvr, '27.27%');
+  assert.equal(writes[0][1].rfdOrdCnt, 0);
+  assert.equal(writes[0][1].rfdAmt, 0);
+  assert.equal(writes[0][1].daysOnShelf, 21);
+  assert.equal(writes[0][1].chnlCate, '图书期刊');
+  assert.equal(writes[0][1].compassCollectedAt, writes[0][1].exposureCollectedAt);
   // 未在售商品(10000003)不在 repo 返回里 → 不写; 10000002 负数/坏值不写。
   assert.equal(writes.some(w => w[0].goodsId === '10000002'), false);
   assert.equal(writes.some(w => w[0].goodsId === '10000003'), false);

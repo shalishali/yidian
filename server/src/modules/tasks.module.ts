@@ -57,7 +57,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
   private browseRunning = false;      // 进行中防重入
   private browseIntervalTicks = Number(process.env.BROWSE_INTERVAL_TICKS || 60); // 真实拉取间隔: 默认 60 轮 = 30 分钟
   private browseFirstTick = Number(process.env.BROWSE_FIRST_TICK || 10);          // 首次探测: 启动后 ~5min
-  private lastBrowseRun = -1000;      // 上次"真实拉取"的 tick(未登录空转不计), 初值负数让首轮探测即可能触发
+  private lastBrowseRun = Number.NEGATIVE_INFINITY;  // 上次"真实拉取"的 tick, 初值 -∞ 保证启动后首轮探测即可触发(不受间隔配置影响)
 
   /* 网盘对账(m05299): 已发布商品 vs 实际网盘源文件, 24h 一轮; 失败 30min 后重试 */
   private netdiskRunning = false;
@@ -510,17 +510,46 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
         const gid = String(it?.itmId ?? '');
         if (!gid || seen.has(gid) || !live.has(gid)) continue;
         seen.add(gid);
-        const patch: Partial<Pick<Product, 'exposure' | 'browse' | 'exposureCollectedAt' | 'browseCollectedAt'>> = {};
-        for (const [key, stamp, raw] of [
+        const patch: Record<string, any> = {};
+        // 整数计数指标（缺值/坏值不覆盖）
+        const intFields: [string, string, any][] = [
           ['exposure', 'exposureCollectedAt', it.showPv],
           ['browse', 'browseCollectedAt', it.ipv],
-        ] as const) {
+          ['chatUv', 'compassCollectedAt', it.chatUv],
+          ['payByrCnt', 'compassCollectedAt', it.payByrCnt],
+          ['payOrdCnt', 'compassCollectedAt', it.payOrdCnt],
+          ['rfdOrdCnt', 'compassCollectedAt', it.crtRfdOrdCnt],
+          ['daysOnShelf', 'compassCollectedAt', it.daysOnShelf],
+        ];
+        for (const [key, stamp, raw] of intFields) {
           if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw.trim()))) continue;
           const value = Number(raw);
           if (Number.isSafeInteger(value) && value >= 0) {
             patch[key] = value;
             patch[stamp] = collectedAt;
           }
+        }
+        // 金额指标（罗盘返回元字符串 "0.30"；缺值/空串不写 0）
+        for (const [key, raw] of [['payAmt', it.payAmt], ['rfdAmt', it.crtRfdAmt]] as const) {
+          const text = typeof raw === 'string' ? raw.trim() : (typeof raw === 'number' ? String(raw) : '');
+          if (!text) continue;
+          const value = Number(text);
+          if (Number.isFinite(value) && value >= 0) {
+            patch[key] = Math.round(value * 100) / 100;
+            patch.compassCollectedAt = collectedAt;
+          }
+        }
+        // 文本指标（转化率/类目）
+        if (typeof it.ipvPayUcvr === 'string' && /^\d+(\.\d+)?%$/.test(it.ipvPayUcvr.trim())) {
+          patch.payUcvr = it.ipvPayUcvr.trim();
+          patch.compassCollectedAt = collectedAt;
+        }
+        const cateSegs = [it.chnlCateIndustryName, it.chnlCateLevel2Name]
+          .filter((s: any) => typeof s === 'string' && s.trim()).map((s: string) => s.trim());
+        if (cateSegs.length) {
+          const segs = [...new Set(cateSegs)];
+          patch.chnlCate = segs.join('·');
+          patch.compassCollectedAt = collectedAt;
         }
         if (!Object.keys(patch).length) continue;
         const result = await this.productRepo.update({ goodsId: gid, itemStatus: 1 }, patch);
@@ -530,7 +559,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       status.last_error = failed ? `部分商品更新失败：${updated}/${list.length} 件已更新` : null;
       if (updated > 0) {
         status.last_at = new Date().toISOString();
-        await this.logs.add('系统', `📊 曝光/浏览统计已更新 ${updated} 件商品`, failed ? 0 : 1,
+        await this.logs.add('系统', `📊 流量/成交统计已更新 ${updated} 件商品`, failed ? 0 : 1,
           `官方数据罗盘(近1天)返回 ${list.length} 条；${status.last_error || '完成'}`);
       }
     } finally {

@@ -98,6 +98,27 @@ export class Product {
   /** 曝光采集时间（官方数据罗盘 showPv 口径） */
   @Column({ type: 'text', nullable: true })
   exposureCollectedAt: string | null;
+  /** ===== P2.1 官方数据罗盘成交指标（近1天口径，compassCollectedAt 为准）===== */
+  @Column({ type: 'integer', nullable: true })
+  chatUv: number | null;               // 询单人数
+  @Column({ type: 'integer', nullable: true })
+  payByrCnt: number | null;            // 支付人数
+  @Column({ type: 'integer', nullable: true })
+  payOrdCnt: number | null;            // 支付订单数
+  @Column({ type: 'real', nullable: true })
+  payAmt: number | null;               // 支付金额（元）
+  @Column({ type: 'text', nullable: true })
+  payUcvr: string | null;              // 浏览支付转化率（罗盘原样 "27.27%"）
+  @Column({ type: 'integer', nullable: true })
+  rfdOrdCnt: number | null;            // 发起退款订单数
+  @Column({ type: 'real', nullable: true })
+  rfdAmt: number | null;               // 发起退款金额（元）
+  @Column({ type: 'integer', nullable: true })
+  daysOnShelf: number | null;          // 上架天数
+  @Column({ type: 'text', nullable: true })
+  chnlCate: string | null;             // 类目（行业·一级·二级 归并）
+  @Column({ type: 'text', nullable: true })
+  compassCollectedAt: string | null;   // 罗盘成交指标采集时间
   @Column({ type: 'integer', default: 1 })
   itemStatus: number;                // 闲鱼侧状态 1出售中 0已下架
   @Column({ type: 'integer', default: 1 })

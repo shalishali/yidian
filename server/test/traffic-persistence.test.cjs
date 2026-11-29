@@ -26,20 +26,29 @@ test('legacy schema migration and compass collection preserve verified traffic a
     const readTraffic = async () => {
       const list = (await product.list({})).list[0];
       const detail = (await product.detail(id)).product;
-      const pick = ({ exposureNum, browseCount, wantNum, exposureCollectedAt, browseCollectedAt, wantCollectedAt }) =>
-        ({ exposureNum, browseCount, wantNum, exposureCollectedAt, browseCollectedAt, wantCollectedAt });
+      const pick = (o) => ({
+        exposureNum: o.exposureNum, browseCount: o.browseCount, wantNum: o.wantNum,
+        exposureCollectedAt: o.exposureCollectedAt, browseCollectedAt: o.browseCollectedAt, wantCollectedAt: o.wantCollectedAt,
+        chatUv: o.chatUv, payByrCnt: o.payByrCnt, payOrdCnt: o.payOrdCnt, payAmt: o.payAmt, payUcvr: o.payUcvr,
+        rfdOrdCnt: o.rfdOrdCnt, rfdAmt: o.rfdAmt, daysOnShelf: o.daysOnShelf, chnlCate: o.chnlCate,
+        compassCollectedAt: o.compassCollectedAt,
+      });
       assert.deepEqual(pick(list), pick(detail));
       return pick(list);
     };
     assert.deepEqual(await readTraffic(), {
       exposureNum: null, browseCount: null, wantNum: null,
       exposureCollectedAt: null, browseCollectedAt: null, wantCollectedAt: null,
+      chatUv: null, payByrCnt: null, payOrdCnt: null, payAmt: null, payUcvr: null,
+      rfdOrdCnt: null, rfdAmt: null, daysOnShelf: null, chnlCate: null, compassCollectedAt: null,
     });
 
     // 官方数据罗盘采集：showPv→曝光、ipv→浏览；想要无来源保持未采集。
-    // 重复 itmId(翻页漂移)只算一次。
+    // 重复 itmId(翻页漂移)只算一次。成交指标(chatUv/pay*/退款/上架天数/类目)同批落库。
     let compass = { ok: true, total: 1, pages: 2, list: [
-      { itmId: id, showPv: '2294', ipv: 228, chatUv: 15, payOrdCnt: 14, payAmt: '1.40', ipvPayUcvr: '11.57%' },
+      { itmId: id, showPv: '2294', ipv: 228, chatUv: 15, payByrCnt: 3, payOrdCnt: 14, payAmt: '1.40',
+        ipvPayUcvr: '11.57%', crtRfdOrdCnt: 1, crtRfdAmt: '0.10', daysOnShelf: 21,
+        chnlCateIndustryName: '图书期刊', chnlCateLevel2Name: '电子资料' },
       { itmId: id, showPv: 999, ipv: 999 },
     ] };
     let probe = { state: 'SUCCESS', page_login: true };
@@ -59,9 +68,19 @@ test('legacy schema migration and compass collection preserve verified traffic a
     assert.ok(Number.isFinite(Date.parse(collected.exposureCollectedAt)));
     assert.equal(collected.browseCollectedAt, collected.exposureCollectedAt);
     assert.equal(collected.wantCollectedAt, null);
+    assert.equal(collected.chatUv, 15);
+    assert.equal(collected.payByrCnt, 3);
+    assert.equal(collected.payOrdCnt, 14);
+    assert.equal(collected.payAmt, 1.4);
+    assert.equal(collected.payUcvr, '11.57%');
+    assert.equal(collected.rfdOrdCnt, 1);
+    assert.equal(collected.rfdAmt, 0.1);
+    assert.equal(collected.daysOnShelf, 21);
+    assert.equal(collected.chnlCate, '图书期刊·电子资料');
+    assert.equal(collected.compassCollectedAt, collected.exposureCollectedAt);
 
-    // 无效/缺失字段不覆盖旧值。
-    compass = { ok: true, list: [{ itmId: id, showPv: null, ipv: undefined }] };
+    // 无效/缺失字段不覆盖旧值（含成交指标）。
+    compass = { ok: true, list: [{ itmId: id, showPv: null, ipv: undefined, payAmt: 'x', payUcvr: 'abc' }] };
     await scheduler.browseStats();
     assert.deepEqual(await readTraffic(), collected);
 

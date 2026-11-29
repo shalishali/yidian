@@ -44,7 +44,7 @@
         <el-button type="primary" :icon="Plus" @click="$router.push('/product/edit')">新建发布</el-button>
       </div>
 
-      <p class="tip">曝光/浏览来自闲鱼官方数据罗盘（近1天口径）；想要暂无官方数据源。「未采集」不等于 0。</p>
+      <p class="tip">曝光/浏览/询单/订单/金额/转化率来自闲鱼官方数据罗盘（近1天口径）；想要暂无官方数据源。「未采集」不等于 0。</p>
       <el-table :data="rows" v-loading="loading" stripe @row-click="showDetail" @selection-change="(s) => (selected = s)">
         <el-table-column type="selection" width="42" />
         <el-table-column label="商品" min-width="300">
@@ -81,6 +81,18 @@
         </el-table-column>
         <el-table-column label="想要" width="90" align="right">
           <template #default="{ row }"><span :title="metricTime(row.wantCollectedAt)">{{ formatMetric(row.wantNum) }}</span></template>
+        </el-table-column>
+        <el-table-column label="询单" width="80" align="right">
+          <template #default="{ row }"><span :title="metricTime(row.compassCollectedAt)">{{ formatMetric(row.chatUv) }}</span></template>
+        </el-table-column>
+        <el-table-column label="订单" width="80" align="right">
+          <template #default="{ row }"><span :title="orderTip(row)">{{ formatMetric(row.payOrdCnt) }}</span></template>
+        </el-table-column>
+        <el-table-column label="金额" width="90" align="right">
+          <template #default="{ row }"><span :title="metricTime(row.compassCollectedAt)">{{ formatAmount(row.payAmt) }}</span></template>
+        </el-table-column>
+        <el-table-column label="转化率" width="90" align="right">
+          <template #default="{ row }"><span :title="metricTime(row.compassCollectedAt)">{{ row.payUcvr || '—' }}</span></template>
         </el-table-column>
         <el-table-column label="库存" width="80">
           <template #default="{ row }">
@@ -234,6 +246,14 @@
           <el-descriptions-item label="曝光"><span :title="metricTime(detailRow.exposureCollectedAt)">{{ formatMetric(detailRow.exposureNum) }}</span></el-descriptions-item>
           <el-descriptions-item label="浏览"><span :title="metricTime(detailRow.browseCollectedAt)">{{ formatMetric(detailRow.browseCount) }}</span></el-descriptions-item>
           <el-descriptions-item label="想要"><span :title="metricTime(detailRow.wantCollectedAt)">{{ formatMetric(detailRow.wantNum) }}</span></el-descriptions-item>
+          <el-descriptions-item label="询单人数"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.chatUv) }}</span></el-descriptions-item>
+          <el-descriptions-item label="支付人数"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.payByrCnt) }}</span></el-descriptions-item>
+          <el-descriptions-item label="支付订单"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatMetric(detailRow.payOrdCnt) }}</span></el-descriptions-item>
+          <el-descriptions-item label="支付金额"><span :title="metricTime(detailRow.compassCollectedAt)">{{ formatAmount(detailRow.payAmt) }}</span></el-descriptions-item>
+          <el-descriptions-item label="浏览转化率"><span :title="metricTime(detailRow.compassCollectedAt)">{{ detailRow.payUcvr || '—' }}</span></el-descriptions-item>
+          <el-descriptions-item label="发起退款"><span :title="metricTime(detailRow.compassCollectedAt)">{{ detailRow.rfdOrdCnt != null ? detailRow.rfdOrdCnt + ' 单' : '—' }}{{ detailRow.rfdAmt != null ? ' / ¥' + detailRow.rfdAmt : '' }}</span></el-descriptions-item>
+          <el-descriptions-item label="上架天数"><span :title="metricTime(detailRow.compassCollectedAt)">{{ detailRow.daysOnShelf != null ? detailRow.daysOnShelf + ' 天' : '—' }}</span></el-descriptions-item>
+          <el-descriptions-item label="平台类目"><span :title="metricTime(detailRow.compassCollectedAt)">{{ detailRow.chnlCate || '—' }}</span></el-descriptions-item>
           <el-descriptions-item label="发货配置">
             <el-tag v-if="detailRow.ydisks_rule" type="success" size="small">Ydisks 规则</el-tag>
             <el-tag v-else-if="detailRow.executor === 'yidian'" type="warning" size="small">yidian 引擎</el-tag>
@@ -275,6 +295,15 @@ const shops = ref([]);
 const loading = ref(false);
 const formatMetric = (value) => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '未采集';
 const metricTime = (value) => value ? `最近采集：${fmtTime(value)}` : '尚未采集';
+const formatAmount = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0) ? `¥${value.toFixed(2)}` : '未采集';
+const orderTip = (row) => {
+  const base = metricTime(row.compassCollectedAt);
+  const parts = [];
+  if (row.rfdOrdCnt != null) parts.push(`退款 ${row.rfdOrdCnt} 单${row.rfdAmt != null ? ` / ¥${row.rfdAmt}` : ''}`);
+  if (row.daysOnShelf != null) parts.push(`上架 ${row.daysOnShelf} 天`);
+  if (row.chnlCate) parts.push(row.chnlCate);
+  return parts.length ? `${base}\n${parts.join('｜')}` : base;
+};
 
 // P0.4 来源标注（白名单外/未标注在发布与重发布时被拦截）
 const selected = ref([]);

@@ -130,6 +130,17 @@ export class ProductService {
       exposureCollectedAt: p.exposureCollectedAt ?? null,
       browseCollectedAt: p.browseCollectedAt ?? null,
       wantCollectedAt: p.wantCollectedAt ?? null,
+      // P2.1 罗盘成交指标（compassCollectedAt 为准，缺采集时间不展示）
+      chatUv: p.compassCollectedAt ? p.chatUv ?? null : null,
+      payByrCnt: p.compassCollectedAt ? p.payByrCnt ?? null : null,
+      payOrdCnt: p.compassCollectedAt ? p.payOrdCnt ?? null : null,
+      payAmt: p.compassCollectedAt ? p.payAmt ?? null : null,
+      payUcvr: p.compassCollectedAt ? p.payUcvr ?? null : null,
+      rfdOrdCnt: p.compassCollectedAt ? p.rfdOrdCnt ?? null : null,
+      rfdAmt: p.compassCollectedAt ? p.rfdAmt ?? null : null,
+      daysOnShelf: p.compassCollectedAt ? p.daysOnShelf ?? null : null,
+      chnlCate: p.compassCollectedAt ? p.chnlCate ?? null : null,
+      compassCollectedAt: p.compassCollectedAt ?? null,
     };
   }
 
