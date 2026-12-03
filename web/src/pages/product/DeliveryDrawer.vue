@@ -408,16 +408,24 @@ async function save() {
   if (form.wp_txt && form.wp_txt.trim()) {
     try {
       const r = await http.post('/publish/check_text', { title: '', desc: form.wp_txt });
-      if (r && r.hits && r.hits.length) {
+      // 发货内容是发给已付款买家的私信，交付类词汇(网盘/链接/提取码/压缩包等)属正常话术，
+      // 只有引流/极限/医疗功效等高危词才警告（上架文案检查仍用全量词表）
+      const DELIVERY_OK = /网盘|链接|提取码|压缩|解压|邮箱|数字版|电子|素材|在线|线上|夸克|U盘|硬盘/;
+      const hits = ((r && r.hits) || []).filter((w) => !DELIVERY_OK.test(String(w)));
+      if (hits.length) {
         await ElMessageBox.confirm(
-          `发货内容命中违禁词：${r.hits.join('、')}。这些词出现在发给买家的消息里可能触发闲鱼虚拟商品风控，建议改用中性表述。仍要保存吗？`,
+          `发货内容命中违禁词：${hits.join('、')}。这些词出现在发给买家的消息里可能触发闲鱼虚拟商品风控，建议改用中性表述。仍要保存吗？`,
           '发货内容违禁词警告',
           { confirmButtonText: '仍要保存', cancelButtonText: '回去改', type: 'warning' },
         );
       }
     } catch (e) {
-      if (e === 'cancel' || e === 'close') return;
-      throw e;
+      if (e === 'cancel' || e === 'close') {
+        ElMessage.info('已取消保存：请先修改提示的违禁词');
+        return;
+      }
+      ElMessage.error(`保存前检查失败：${e && e.message ? e.message : e}`);
+      return;
     }
   }
   saving.value = true;
