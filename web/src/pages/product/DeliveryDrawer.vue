@@ -447,7 +447,8 @@ async function save() {
     ElMessage.success('发货配置已保存');
     // 引擎卡同步结果提示（无规则=人工/Mode B 品属正常，静默）
     if (res?.card_sync?.ok) {
-      ElMessage.success(`发货文案已同步引擎卡 #${(res.card_sync.card_ids || []).join(',')}`);
+      const ids = (res.card_sync.card_ids || []).join(',');
+      ElMessage.success(ids ? `发货文案已同步引擎卡 #${ids}` : '发货配置已保存，引擎卡同步后台执行中');
     } else if (res?.card_sync?.reason && String(res.card_sync.reason).indexOf('无引擎规则') === -1) {
       ElMessage.warning(`引擎卡未同步：${res.card_sync.reason}`);
     }

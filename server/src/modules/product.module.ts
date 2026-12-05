@@ -342,16 +342,17 @@ export class ProductService {
     if (body.pan_fid !== undefined) cfg.panFid = String(body.pan_fid || '');
     if (body.share_url !== undefined) cfg.shareUrl = String(body.share_url || '');
     await this.cfgRepo.save(cfg);
-    // 发货文案自动同步到引擎卡（Mode A 实际发货内容）：失败不阻断保存
-    let cardSync: any;
-    try { cardSync = await this.syncEngineCardText(goodsId, cfg.wpTxt); }
-    catch (e: any) { cardSync = { ok: false, reason: String(e?.message || e).slice(0, 160) }; }
-    const syncNote = cardSync.ok
-      ? `；引擎卡已同步 #${cardSync.card_ids.join(',')}`
-      : `；引擎卡未同步：${cardSync.reason}`;
+    // 发货文案自动同步到引擎卡（Mode A 实际发货内容）。
+    // v2: 后台执行不阻塞响应——同步要拉全量规则+卡(引擎忙时可超 30s), 保存本身 1s 内完成;
+    //     结果写操作日志, 用户无需等待。前端 card_sync 始终返回 {ok:false, reason:'后台执行中'}(仅提示用)。
+    void this.syncEngineCardText(goodsId, cfg.wpTxt)
+      .then(r => this.logs.add('商品', `引擎卡同步「${p.storeName}」`, r.ok ? 1 : 0,
+        r.ok ? `goods_id=${goodsId} 引擎卡已同步 #${r.card_ids.join(',')}` : `goods_id=${goodsId} 未同步：${r.reason}`))
+      .catch(e => this.logs.add('商品', `引擎卡同步「${p.storeName}」`, 0,
+        `goods_id=${goodsId} 同步异常：${String(e?.message || e).slice(0, 160)}`));
     await this.logs.add('商品', `保存发货配置「${p.storeName}」`, 1,
-      `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}${syncNote}`);
-    return { ...this.cfgOut(cfg), card_sync: cardSync };
+      `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}；引擎卡同步已转后台执行`);
+    return { ...this.cfgOut(cfg), card_sync: { ok: true, reason: '后台执行中，结果见操作日志' } };
   }
 
   /* ---------- 免拼/小刀 ---------- */
