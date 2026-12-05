@@ -337,12 +337,14 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
 
   /* 6. 卡单告警(症状网兜底): 真实订单付款后 2 小时仍未发货 → 推送+日志。
      不猜测死因(会话过期/规则被清/引擎挂掉/Mode B 失败)——只要症状出现就告警,
-     同一订单 6 小时内不重复打扰。2026-11-28 服务器事故: 8 单卡 11 小时无告警。 */
+     同一订单 6 小时内不重复打扰。2026-11-28 服务器事故: 8 单卡 11 小时无告警。
+     2026-12-05 扩展: 状态 0(引擎状态未知)的已付款真实单也纳入——引擎 SQLITE_BUSY
+     崩掉自动化事件时, 订单状态同步与发货双双失灵, 行停在 0, 原告警漏网。 */
   private async stuckOrderAlarm() {
     const now = Date.now();
     const cutoff = new Date(now - 2 * 3600_000).toISOString();
     const stuck = await this.orderRepo.createQueryBuilder('o')
-      .where('o.orderStatus = 1')
+      .where('o.orderStatus IN (0, 1)')
       .andWhere('o.isReal = 1')
       .andWhere('o.sendTime IS NULL')
       .andWhere("datetime(o.payTime) < datetime(:d)", { d: cutoff })
