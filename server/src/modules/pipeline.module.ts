@@ -128,6 +128,9 @@ export class PipelineService implements OnModuleInit {
     product.nickId = product.nickId || 'ydisks';
     product.storeName = title;
     product.price = price;
+    // 商品简介(2026-12-06: xy webhook 回传 description, 详情页"商品简介"来源; 有值才覆盖)
+    const desc = String(body?.description || '').trim();
+    if (desc) product.storeInfo = desc.slice(0, 2000);
     if (imgUrls.length) {
       product.picUrl = imgUrls[0];
       product.sliderImage = imgUrls;
