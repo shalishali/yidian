@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "description": "易店工作台 —— 闲鱼个人卖家的本地自动发货 / 上架运营后台",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/shalishali/yidian.git"

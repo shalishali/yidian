@@ -12,6 +12,7 @@
 ![NestJS](https://img.shields.io/badge/NestJS-10-E0234E?logo=nestjs&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3-42B883?logo=vue.js&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-better--sqlite3-003B57?logo=sqlite&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
 
 </div>
 
@@ -252,4 +253,6 @@ pnpm --filter server test     # 先 tsc 编译，再跑 server/test/*.test.cjs
 
 ## 📄 许可证
 
-仓库暂未声明开源许可证。在许可证明确之前，默认保留所有权利；如需二次分发或商业使用，请先联系作者。
+[MIT](LICENSE) © 2026 shalishali
+
+可自由使用、修改、分发、商用，保留版权与许可声明即可。软件按「现状」提供，不附带任何担保；因使用本项目产生的账号风险与合规责任由使用者自行承担（见上节免责声明）。

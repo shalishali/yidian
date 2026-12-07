@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "description": "易店工作台 - 后端 API (NestJS + TypeORM + SQLite)",
+  "license": "MIT",
   "scripts": {
     "dev": "ts-node src/main.ts",
     "build": "tsc",
