@@ -2,7 +2,7 @@
   "name": "server",
   "private": true,
   "version": "0.1.0",
-  "description": "易店复刻 - 后端 API (NestJS + TypeORM + SQLite)",
+  "description": "易店工作台 - 后端 API (NestJS + TypeORM + SQLite)",
   "scripts": {
     "dev": "ts-node src/main.ts",
     "build": "tsc",
