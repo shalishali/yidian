@@ -229,7 +229,7 @@ pnpm --filter server test     # 先 tsc 编译，再跑 server/test/*.test.cjs
 
 ## 🗺️ 路线图
 
-见 [ROADMAP.md](ROADMAP.md)。当前重点是「规模化铺货下的账号安全」：发布节奏控制、违禁词自检、主图查重、卡单告警、账号健康度。
+见 [docs/ROADMAP.md](docs/ROADMAP.md)。当前重点是「规模化铺货下的账号安全」：发布节奏控制、违禁词自检、主图查重、卡单告警、账号健康度。
 
 ## ❓ FAQ
 
