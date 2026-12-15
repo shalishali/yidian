@@ -545,7 +545,7 @@ async function doRepublish() {
     if (republishForm.title) patch.title = republishForm.title;
     if (republishForm.price > 0) patch.price = republishForm.price;
     if (republishForm.description) patch.description = republishForm.description;
-    const r = await http.post('/ydisks/republish', { goods_id: republishForm.goods_id, patch });
+    const r = await http.post('/ydisks/republish', { goods_id: republishForm.goods_id, patch }, { timeout: 200000 });
     ElMessage.success(`重发布成功，新商品ID ${String(r.item_id).slice(-6)}；旧品请到闲鱼 App 删除`);
     republishVisible.value = false;
     refresh();

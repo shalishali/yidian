@@ -707,7 +707,8 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     // Mode B(接管)商品重发布时告诉 xy 不建引擎规则——yidian 自己发货, 双通道会重复发
     const cfgRow = await this.cfgRepo.findOne({ where: { goodsId } });
     const executor = cfgRow?.executor === 'yidian' ? 'yidian' : 'ydisks';
-    const r: any = await this.pan.callXy('post', '/api/republish', { item_id: goodsId, patch, executor }, 30_000);
+    // 单件重发布同步执行文本+全部商品图 AI 合规检查，可能超过 30s
+    const r: any = await this.pan.callXy('post', '/api/republish', { item_id: goodsId, patch, executor }, 180_000);
     await this.logs.add('流水线', `编辑重发布 ${goodsId} → ${r?.item_id}`, 1, JSON.stringify(patch).slice(0, 120));
     return r;
   }
