@@ -103,10 +103,40 @@ export function verifyPwd(pwd: string, stored: string): boolean {
   return crypto.createHash('sha256').update('yidian:' + pwd).digest('hex') === stored;
 }
 
-/* 登录失败锁定（S4）：同账号 5 次失败锁 10 分钟 */
-const loginFails = new Map<string, { fails: number; lockUntil: number }>();
+/* 登录失败锁定（S4）：同账号 5 次失败锁 10 分钟；失败表有容量上限与定时过期清理 */
+interface LoginFailRecord { fails: number; lockUntil: number; expireAt: number; }
+const loginFails = new Map<string, LoginFailRecord>();
 const MAX_FAILS = 5;
 const LOCK_MS = 10 * 60_000;
+const MAX_FAIL_KEYS = 10_000;
+const MAX_FAIL_KEY_LEN = 128;
+
+function loginFailKey(account: any): string {
+  const raw = String(account ?? '').trim();
+  if (!raw) return '_';
+  if (raw.length <= MAX_FAIL_KEY_LEN) return raw;
+  return 'sha256:' + crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function pruneLoginFails(now = Date.now()) {
+  for (const [k, v] of loginFails) {
+    if (v.expireAt <= now && v.lockUntil <= now) loginFails.delete(k);
+  }
+}
+
+function setLoginFail(key: string, rec: LoginFailRecord) {
+  if (!loginFails.has(key) && loginFails.size >= MAX_FAIL_KEYS) {
+    let oldestKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [k, v] of loginFails) {
+      if (v.expireAt < oldestAt) { oldestAt = v.expireAt; oldestKey = k; }
+    }
+    if (oldestKey !== null) loginFails.delete(oldestKey);
+  }
+  loginFails.set(key, rec);
+}
+
+setInterval(() => pruneLoginFails(), 60_000).unref();
 
 @Injectable()
 export class AuthService {
@@ -120,24 +150,28 @@ export class AuthService {
     const okPwd = user ? verifyPwd(String(pwd || ''), user.pwdHash) : false;
     if (!user || !okPwd) {
       // 失败计数与锁定
-      const key = String(account || '').trim() || '_';
-      const rec = loginFails.get(key) || { fails: 0, lockUntil: 0 };
-      if (rec.lockUntil > Date.now()) {
-        const mins = Math.ceil((rec.lockUntil - Date.now()) / 60000);
+      const key = loginFailKey(account);
+      const now = Date.now();
+      pruneLoginFails(now);
+      const rec = loginFails.get(key) || { fails: 0, lockUntil: 0, expireAt: 0 };
+      if (rec.lockUntil > now) {
+        const mins = Math.ceil((rec.lockUntil - now) / 60000);
         throw new HttpException(`失败次数过多，账号已锁定，请 ${mins} 分钟后再试`, HttpStatus.BAD_REQUEST);
       }
       rec.fails += 1;
       if (rec.fails >= MAX_FAILS) {
-        rec.lockUntil = Date.now() + LOCK_MS;
+        rec.lockUntil = now + LOCK_MS;
         rec.fails = 0;
-        loginFails.set(key, rec);
+        rec.expireAt = rec.lockUntil;
+        setLoginFail(key, rec);
         throw new HttpException('失败次数过多，账号已锁定 10 分钟', HttpStatus.BAD_REQUEST);
       }
-      loginFails.set(key, rec);
+      rec.expireAt = now + LOCK_MS;
+      setLoginFail(key, rec);
       throw new HttpException(`账号或密码错误（连续失败 ${MAX_FAILS} 次将锁定 10 分钟）`, HttpStatus.BAD_REQUEST);
     }
     // 登录成功：清计数；旧格式密码哈希升级为 scrypt
-    loginFails.delete(user.account);
+    loginFails.delete(loginFailKey(user.account));
     if (!user.pwdHash.startsWith('scrypt$')) {
       user.pwdHash = hashPwd(String(pwd || ''));
       await this.userRepo.save(user);

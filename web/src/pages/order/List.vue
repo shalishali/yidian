@@ -55,7 +55,10 @@
 
     <!-- 详情抽屉 -->
     <el-drawer v-model="detailVisible" title="订单详情" size="560px">
-      <div v-if="detail" v-loading="detailLoading">
+      <div v-loading="detailLoading" style="min-height:120px;">
+        <el-alert v-if="detailError" type="error" :closable="false" :title="'详情加载失败：' + detailError" style="margin-bottom:10px;" />
+        <el-button v-if="detailError" size="small" style="margin-bottom:10px;" @click="reloadDetail">重试加载</el-button>
+        <template v-if="detail">
         <el-descriptions :column="2" border size="small">
           <el-descriptions-item label="订单号" :span="2"><span class="yd-mono">{{ detail.order.order_id }}</span></el-descriptions-item>
           <el-descriptions-item label="状态">
@@ -65,7 +68,7 @@
           <el-descriptions-item label="买家">
             {{ detail.order.uid }}
             <span v-if="detail.order.buyerId" class="yd-mono" style="color:#9A9EB8;font-size:11px;margin-left:4px;">{{ detail.order.buyerId }}</span>
-            <el-button link type="danger" size="small" style="margin-left:6px;" @click="blacklistBuyer">拉黑</el-button>
+            <el-button link type="danger" size="small" style="margin-left:6px;" :disabled="detailBusy" @click="blacklistBuyer">拉黑</el-button>
           </el-descriptions-item>
           <el-descriptions-item label="数量">{{ detail.order.total_num }}</el-descriptions-item>
           <el-descriptions-item label="商品" :span="2">{{ detail.order.title }}</el-descriptions-item>
@@ -76,7 +79,7 @@
         <div class="yd-form-sec" style="margin-top:14px;">
           <div class="t">备注</div>
           <el-input v-model="beizu" type="textarea" :rows="2" placeholder="订单备注" />
-          <el-button size="small" type="primary" style="margin-top:8px;" @click="saveBeizu">保存备注</el-button>
+          <el-button size="small" type="primary" style="margin-top:8px;" :disabled="detailBusy" @click="saveBeizu">保存备注</el-button>
         </div>
 
         <div v-if="detail.delivery_content" class="yd-form-sec">
@@ -100,23 +103,25 @@
         </div>
 
         <div v-if="detail.order.order_status === 5" style="display:flex;gap:10px;">
-          <el-button type="danger" @click="refund(true)">同意退款</el-button>
-          <el-button @click="refund(false)">拒绝退款</el-button>
+          <el-button type="danger" :disabled="detailBusy" @click="refund(true)">同意退款</el-button>
+          <el-button :disabled="detailBusy" @click="refund(false)">拒绝退款</el-button>
         </div>
         <div v-if="detail.order.order_status === 2" style="display:flex;gap:10px;">
-          <el-button type="primary" @click="confirmReceive">确认收货（交易完成）</el-button>
+          <el-button type="primary" :disabled="detailBusy" @click="confirmReceive">确认收货（交易完成）</el-button>
         </div>
         <div v-if="detail.order.is_real && detail.order.rate !== 1" style="display:flex;gap:10px;margin-top:10px;">
-          <el-button type="warning" plain :loading="rating" @click="rateNow">触发评价（Ydisks 账号任务）</el-button>
+          <el-button type="warning" plain :loading="rating" :disabled="detailBusy" @click="rateNow">触发评价（Ydisks 账号任务）</el-button>
           <span style="color:#9A9EB8;font-size:12px;align-self:center;">平台无单订单评价 API：触发引擎立即扫描到期订单批量评价</span>
         </div>
+        </template>
+        <el-empty v-else-if="!detailLoading && !detailError" description="暂无订单详情" />
       </div>
     </el-drawer>
   </div>
 </template>
 
 <script setup>
-import { reactive, ref, onMounted } from 'vue';
+import { reactive, ref, computed, onMounted } from 'vue';
 import { Search } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import http from '../../api';
@@ -131,7 +136,18 @@ const loading = ref(false);
 const detailVisible = ref(false);
 const detailLoading = ref(false);
 const detail = ref(null);
+const detailError = ref('');
+const detailOrderId = ref('');
 const beizu = ref('');
+const actionBusy = ref(false);
+let detailSeq = 0;
+const detailBusy = computed(() => detailLoading.value || !!detailError.value || !detail.value || actionBusy.value);
+const isCurrentOrder = (orderId) => detail.value?.order?.order_id === orderId;
+async function runDetailAction(orderId, fn) {
+  if (actionBusy.value || detailLoading.value || detailError.value || !detail.value || !isCurrentOrder(orderId)) return;
+  actionBusy.value = true;
+  try { await fn(); } finally { actionBusy.value = false; }
+}
 
 const fmt = (t) => (t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—');
 const statusType = (s) => ({ 1: 'warning', 2: 'primary', 3: 'success', 9: 'success', 5: 'danger', 6: 'danger' }[s] || 'info');
@@ -147,12 +163,30 @@ async function load(p) {
 }
 
 async function openDetail(row) {
+  const oid = row?.order_id;
+  if (!oid) return;
+  const seq = ++detailSeq;
+  detailOrderId.value = oid;
   detailVisible.value = true;
+  detail.value = null;
+  beizu.value = '';
+  detailError.value = '';
   detailLoading.value = true;
   try {
-    detail.value = await http.get(`/home/xy_info/${row.order_id}`);
-    beizu.value = detail.value.order.beizu || '';
-  } finally { detailLoading.value = false; }
+    const d = await http.get(`/home/xy_info/${oid}`);
+    if (seq !== detailSeq) return;   // 已打开其它订单，丢弃过期响应
+    if (!d || !d.order) throw new Error('返回数据异常');
+    detail.value = d;
+    beizu.value = d.order.beizu || '';
+  } catch (e) {
+    if (seq === detailSeq) detailError.value = String(e?.message || e || '加载失败');
+  } finally {
+    if (seq === detailSeq) detailLoading.value = false;
+  }
+}
+
+function reloadDetail() {
+  if (detailOrderId.value) openDetail({ order_id: detailOrderId.value });
 }
 
 async function manualSend(row) {
@@ -175,58 +209,78 @@ async function remind(row) {
 }
 
 async function saveBeizu() {
-  await http.post('/home/order/beizu', { order_id: detail.value.order.order_id, beizu: beizu.value });
-  ElMessage.success('备注已保存');
-  load();
+  const orderId = detail.value?.order?.order_id;
+  if (!orderId) return;
+  await runDetailAction(orderId, async () => {
+    await http.post('/home/order/beizu', { order_id: orderId, beizu: beizu.value });
+    ElMessage.success('备注已保存');
+    await Promise.all([load(), isCurrentOrder(orderId) ? openDetail({ order_id: orderId }) : null]);
+  });
 }
 
 async function refund(agree) {
-  const res = await ElMessageBox.prompt(agree ? '退款原因（可选）' : '拒绝原因', agree ? '同意退款' : '拒绝退款', {
-    inputPlaceholder: '原因',
-  }).catch(() => null);
-  if (!res) return; // 用户取消，不再抛未捕获 rejection
-  await http.post('/home/order/refund_handle', {
-    order_id: detail.value.order.order_id, agree, reason: res.value || '',
+  const orderId = detail.value?.order?.order_id;
+  if (!orderId) return;
+  await runDetailAction(orderId, async () => {
+    const res = await ElMessageBox.prompt(agree ? '退款原因（可选）' : '拒绝原因', agree ? '同意退款' : '拒绝退款', {
+      inputPlaceholder: '原因',
+    }).catch(() => null);
+    if (!res || !isCurrentOrder(orderId)) return;
+    await http.post('/home/order/refund_handle', {
+      order_id: orderId, agree, reason: res.value || '',
+    });
+    ElMessage.success('已处理');
+    await Promise.all([load(), isCurrentOrder(orderId) ? openDetail({ order_id: orderId }) : null]);
   });
-  ElMessage.success('已处理');
-  openDetail(detail.value.order);
-  load();
 }
 
 const rating = ref(false);
 async function rateNow() {
-  rating.value = true;
-  try {
-    await http.post('/ydisks/rate_now', { cookie_id: detail.value.order.shop_nick });
-    ElMessage.success('评价任务已触发（引擎将立即批量评价到期订单）');
-  } finally { rating.value = false; }
+  const o = detail.value?.order;
+  if (!o) return;
+  const orderId = o.order_id;
+  await runDetailAction(orderId, async () => {
+    rating.value = true;
+    try {
+      await http.post('/ydisks/rate_now', { cookie_id: o.shop_nick });
+      ElMessage.success('评价任务已触发（引擎将立即批量评价到期订单）');
+    } finally { rating.value = false; }
+  });
 }
 
 /** 一键拉黑（N1）：同时带 uid + 昵称入库；引擎按双通道任一命中拦截 */
 async function blacklistBuyer() {
-  const o = detail.value.order;
-  const res = await ElMessageBox.prompt(
-    `将拉黑买家「${o.uid}」，其新订单将一律拦截不发货（是否顺带关单可在黑名单页设置）。可填写原因：`,
-    '一键拉黑',
-    { inputPlaceholder: '拉黑原因（可选）', type: 'warning', confirmButtonText: '拉黑', cancelButtonText: '取消' },
-  ).catch(() => null);
-  if (!res) return;
-  await http.post('/home/Blacklist/save', {
-    buyer_uid: o.buyerId || o.uid,   // 无 uid 时以昵称入库，引擎双通道同样命中
-    nick: o.uid,
-    reason: res.value || '',
-    auto_close: 0,
+  const o = detail.value?.order;
+  if (!o) return;
+  const orderId = o.order_id;
+  await runDetailAction(orderId, async () => {
+    const res = await ElMessageBox.prompt(
+      `将拉黑买家「${o.uid}」，其新订单将一律拦截不发货（是否顺带关单可在黑名单页设置）。可填写原因：`,
+      '一键拉黑',
+      { inputPlaceholder: '拉黑原因（可选）', type: 'warning', confirmButtonText: '拉黑', cancelButtonText: '取消' },
+    ).catch(() => null);
+    if (!res || !isCurrentOrder(orderId)) return;
+    await http.post('/home/Blacklist/save', {
+      buyer_uid: o.buyerId || o.uid,   // 无 uid 时以昵称入库，引擎双通道同样命中
+      nick: o.uid,
+      reason: res.value || '',
+      auto_close: 0,
+    });
+    ElMessage.success('已加入黑名单（系统设置→黑名单 可管理）');
   });
-  ElMessage.success('已加入黑名单（系统设置→黑名单 可管理）');
 }
 
 /** 确认收货：待收货 → 交易完成 */
 async function confirmReceive() {
-  await ElMessageBox.confirm('确认买家已收货？订单将标记为交易完成', '确认收货', { type: 'warning' });
-  await http.post(`/home/order/confirm/${detail.value.order.order_id}`);
-  ElMessage.success('已确认收货');
-  openDetail(detail.value.order);
-  load();
+  const orderId = detail.value?.order?.order_id;
+  if (!orderId) return;
+  await runDetailAction(orderId, async () => {
+    const ok = await ElMessageBox.confirm('确认买家已收货？订单将标记为交易完成', '确认收货', { type: 'warning' }).catch(() => null);
+    if (!ok || !isCurrentOrder(orderId)) return;
+    await http.post(`/home/order/confirm/${orderId}`);
+    ElMessage.success('已确认收货');
+    await Promise.all([load(), isCurrentOrder(orderId) ? openDetail({ order_id: orderId }) : null]);
+  });
 }
 
 onMounted(async () => {

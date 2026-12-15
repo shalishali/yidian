@@ -3,6 +3,7 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as crypto from 'crypto';
 import { hashPwd } from './auth.module';
 import {
   AdminUser, Shop, Product, DeliveryConfig, GrouponOrder, CdkType, CdkCard,
@@ -20,7 +21,7 @@ function mulberry32(seed: number) {
   };
 }
 
-import { UPLOAD_DIR } from '../common/paths';
+import { DATA_DIR, UPLOAD_DIR } from '../common/paths';
 
 function seedImage(name: string, c1: string, c2: string): string {
   if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -58,10 +59,31 @@ export class SeedService implements OnModuleInit {
     if (adminCount > 0) return; // 已初始化
     console.log('[yidian] 首次启动，初始化种子数据…');
 
-    /* 管理员 */
+    /* 管理员：优先 env，未提供则生成强随机密码并落地到仅本机可读文件 */
+    const envPwd = process.env.ADMIN_INIT_PASSWORD || '';
+    const useEnvPwd = envPwd.length > 0;
+    const initialPwd = useEnvPwd ? envPwd : crypto.randomBytes(24).toString('base64url');
+    let pwdFile = '';
+    if (!useEnvPwd) {
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+      pwdFile = path.join(DATA_DIR, 'initial_admin.txt');
+      fs.writeFileSync(pwdFile, [
+        'account: admin',
+        `password: ${initialPwd}`,
+        `created_at: ${new Date().toISOString()}`,
+        '请登录后立即修改密码，并删除本文件。',
+        '',
+      ].join('\n'), { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(pwdFile, 0o600); } catch {}
+    }
     await this.userRepo.save(this.userRepo.create({
-      account: 'admin', pwdHash: hashPwd('123456'), nick: '管理员', avatar: '',
+      account: 'admin', pwdHash: hashPwd(initialPwd), nick: '管理员', avatar: '',
     }));
+    if (!useEnvPwd) {
+      console.log(`[yidian] 管理员初始密码已写入仅本机可读文件：${pwdFile}（请登录后修改密码并删除该文件）`);
+    } else {
+      console.log('[yidian] 管理员初始密码来自 ADMIN_INIT_PASSWORD（请登录后修改）');
+    }
 
     /* 基础配置 */
     const kv = async (key: string, value: any) =>
@@ -74,10 +96,10 @@ export class SeedService implements OnModuleInit {
       switches: { shop_offline: 1, deliver_error: 1, buy_vip: 0, vip_expire: 1, cdk_low: 1, platform: 1 },
     }));
 
-    /* 店铺 */
+    /* 店铺：演示档案强制离线，不伪造心跳/过期时间 */
     const shops = await this.shopRepo.save([
-      this.shopRepo.create({ name: '星辰数码小店', zhanghu: 'xy_star_2024', status: 1, online: 1, lastHeartAt: new Date().toISOString(), expiredAt: new Date(Date.now() + 25 * 60000).toISOString() }),
-      this.shopRepo.create({ name: '白露杂货铺', zhanghu: 'xy_bailu_2024', status: 1, online: 1, lastHeartAt: new Date().toISOString(), expiredAt: new Date(Date.now() + 18 * 60000).toISOString() }),
+      this.shopRepo.create({ name: '星辰数码小店', zhanghu: 'xy_star_2024', status: 1, online: 0 }),
+      this.shopRepo.create({ name: '白露杂货铺', zhanghu: 'xy_bailu_2024', status: 1, online: 0 }),
     ]);
 
     /* 卡卷类型 + 卡密 */
@@ -217,7 +239,7 @@ export class SeedService implements OnModuleInit {
       url: p.picUrl, type: 'image', pid: cat1.id, realName: p.storeName + '.svg',
     })));
 
-    console.log('[yidian] 种子数据完成：admin/123456 · 2 店铺 · 4 商品 · 3 发货配置 · 135 卡密 · 90 订单');
+    console.log('[yidian] 种子数据完成：2 演示店铺（离线） · 4 商品 · 3 发货配置 · 135 卡密 · 90 订单');
   }
 }
 

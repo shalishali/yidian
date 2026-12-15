@@ -91,17 +91,22 @@
     <div class="yd-card" style="margin-top:14px;border:1px solid #F3D9A4;">
       <div class="yd-card-title">Mode B · yidian 引擎接管真实发货</div>
       <div style="display:flex;align-items:center;gap:14px;">
-        <el-switch v-model="modeB.live" :loading="modeBLoading" @change="toggleModeB"
+        <el-switch v-model="modeB.live" :loading="modeBLoading" :disabled="!modeBLoaded || modeBLoading" @change="toggleModeB"
           style="--el-switch-on-color:#E8734A;" />
-        <el-tag :type="modeB.live ? 'danger' : 'info'" effect="dark">
+        <el-tag v-if="modeBError" type="danger" effect="dark">状态未知/读取失败</el-tag>
+        <el-tag v-else-if="!modeBLoaded" type="info" effect="dark">状态读取中…</el-tag>
+        <el-tag v-else :type="modeB.live ? 'danger' : 'info'" effect="dark">
           {{ modeB.live ? 'LIVE：真实发送中' : '演练模式（不外发）' }}
         </el-tag>
+        <el-button v-if="modeBError" link type="primary" :loading="modeBLoading" @click="loadModeB">重试</el-button>
         <span style="color:var(--yd-ink-2);font-size:12.5px;">
           对「接管」商品的真实订单执行 yidian 决策（黑名单/限购/卡密/网盘模板）→ 经 Ydisks 真实发消息给买家 → 确认发货
         </span>
       </div>
-      <el-alert type="warning" :closable="false" style="margin-top:10px;"
+      <el-alert v-if="modeBLoaded && !modeBError" type="warning" :closable="false" style="margin-top:10px;"
         title="演练模式默认开启：完整决策只写日志不外发。接管商品后先观察日志核对内容，再开 LIVE。" />
+      <el-alert v-else-if="modeBError" type="error" :closable="false" style="margin-top:10px;"
+        :title="'Mode B 状态读取失败：' + modeBError" description="当前无法确认是演练还是 LIVE（不默认展示任何状态），请点击「重试」重新读取。" />
     </div>
 
     <!-- Ydisks 真实数据同步（方案 A） -->
@@ -270,10 +275,23 @@ async function loadPipeline() {
 /* Mode B：yidian 引擎接管真实发货 */
 const modeB = ref({ live: false });
 const modeBLoading = ref(false);
+const modeBLoaded = ref(false);
+const modeBError = ref('');
 async function loadModeB() {
-  try { modeB.value = await http.get('/ydisks/mode_b'); } catch { /* ignore */ }
+  modeBLoading.value = true;
+  modeBError.value = '';
+  try {
+    const r = await http.get('/ydisks/mode_b');
+    if (!r || typeof r.live !== 'boolean') throw new Error('返回数据异常');
+    modeB.value = r;
+    modeBLoaded.value = true;
+  } catch (e) {
+    modeBLoaded.value = false;
+    modeBError.value = String(e?.message || e || '读取失败');
+  } finally { modeBLoading.value = false; }
 }
 async function toggleModeB(val) {
+  if (modeBLoading.value || !modeBLoaded.value) return;
   if (val) {
     const ok = await ElMessageBox.confirm(
       '开启 live 后，yidian 引擎将对「接管」商品的真实订单【真实发送卡密/网盘消息给买家并确认发货】。请先用演练模式核对日志后再开启。确认开启？',
@@ -284,8 +302,15 @@ async function toggleModeB(val) {
   modeBLoading.value = true;
   try {
     const r = await http.post('/ydisks/mode_b', { live: !!val });
+    if (!r || typeof r.live !== 'boolean') throw new Error('返回数据异常');
     modeB.value = r;
+    modeBLoaded.value = true;
+    modeBError.value = '';
     ElMessage.success(val ? 'Mode B 已开启真实发送（live）' : '已切回演练模式');
+  } catch (e) {
+    // 保存失败：回滚开关 UI 到切换前状态
+    modeB.value.live = !val;
+    ElMessage.error('Mode B 状态保存失败，已恢复原状态');
   } finally { modeBLoading.value = false; }
 }
 

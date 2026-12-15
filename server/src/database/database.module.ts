@@ -1,8 +1,10 @@
-import { Module } from '@nestjs/common';
+import { Module, OnApplicationBootstrap } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import * as fs from 'fs';
 import { ALL_ENTITIES } from './entities';
 import { DATA_DIR } from '../common/paths';
+import { ensureDeliverySchema } from './schema';
 
 // M1 修复：__dirname 定位 data 目录，任意 cwd 启动一致
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -32,4 +34,10 @@ function isFreshDb(): boolean {
   ],
   exports: [TypeOrmModule],
 })
-export class DatabaseModule {}
+export class DatabaseModule implements OnApplicationBootstrap {
+  constructor(private dataSource: DataSource) {}
+
+  async onApplicationBootstrap() {
+    await ensureDeliverySchema(this.dataSource);
+  }
+}

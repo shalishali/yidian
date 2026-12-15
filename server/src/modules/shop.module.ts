@@ -62,12 +62,46 @@ export class ShopService {
   async reconnect(id: number, adminId: number) {
     const s = await this.shopRepo.findOne({ where: { id } });
     if (!s) throw new HttpException('店铺不存在', HttpStatus.BAD_REQUEST);
+    const probedAt = new Date().toISOString();
+    let itemCount: number | null = null;
+    let failure = '';
+    try {
+      const accRaw: any = await this.pan.callXy('get', '/api/yd/accounts', undefined, 15_000);
+      if (accRaw && !Array.isArray(accRaw) && (accRaw.success === false || accRaw.error)) {
+        failure = `账号接口错误：${String(accRaw.error || 'success=false').slice(0, 100)}`;
+      } else {
+        const rows = Array.isArray(accRaw?.data) ? accRaw.data : (Array.isArray(accRaw) ? accRaw : null);
+        const ids = (rows || []).map((a: any) => String(
+          (a && typeof a === 'object') ? (a.cookie_id ?? a.id ?? a.account_id ?? '') : (a ?? '')
+        )).filter(Boolean);
+        const cid = ids.find((id: string) => id === String(s.zhanghu));
+        if (!rows) failure = '账号接口返回格式无效';
+        else if (!cid) failure = `引擎账号列表中未找到该店铺账号（${s.zhanghu}）`;
+        else {
+          // 仅用该店铺自己的账号刷新在售表：真正消耗该账号会话并要求引擎返回成功，
+          // 不用全局 /api/yd/items 的结果推断某个店铺在线。
+          const probe: any = await this.pan.callXy('post', '/api/yd/items/get-all-from-account',
+            { cookie_id: cid }, 125_000);
+          if (probe?.success === true) itemCount = Number(probe.total_count) || 0;
+          else failure = `账号会话刷新失败：${String(probe?.error || probe?.msg || 'success!=true').slice(0, 100)}`;
+        }
+      }
+    } catch (e: any) {
+      failure = String(e?.message || e).slice(0, 160) || '会话探测请求失败';
+    }
+    if (itemCount === null) {
+      s.online = 0;
+      await this.shopRepo.save(s);
+      await this.logs.add('系统', `重连店铺「${s.name}」失败`, 0,
+        `按店铺账号会话探测失败：${failure}`, adminId);
+      throw new HttpException(`重连失败：${failure}`, HttpStatus.BAD_REQUEST);
+    }
     s.online = 1;
-    s.lastHeartAt = new Date().toISOString();
-    s.expiredAt = new Date(Date.now() + 30 * 60000).toISOString();
+    s.lastHeartAt = probedAt;
     await this.shopRepo.save(s);
-    await this.logs.add('系统', `重连店铺「${s.name}」`, 1, 'cookie 已刷新（模拟）', adminId);
-    return { online: 1 };
+    await this.logs.add('系统', `重连店铺「${s.name}」`, 1,
+      `按店铺账号会话探测成功：在售 ${itemCount} 条`, adminId);
+    return { online: 1, probed_at: probedAt, source: '/api/yd/items/get-all-from-account', item_count: itemCount };
   }
 
   /** 鱼小铺监控（真实数据：Ydisks analytics，经 xy 代理；引擎离线回退占位） */

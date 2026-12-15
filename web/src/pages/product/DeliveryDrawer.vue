@@ -2,6 +2,7 @@
   <el-drawer v-model="visible" :title="`发货配置 · ${goodsName}`" size="620px" destroy-on-close>
     <div style="padding:0 6px;" v-loading="loading">
       <el-alert v-if="!form" type="warning" :closable="false" title="该商品尚未配置发货" description="选择发货通道后保存，自动发货引擎将按此配置执行。" style="margin-bottom:14px;" />
+      <el-alert v-if="loadError" type="error" :closable="false" :title="'加载失败：' + loadError" style="margin-bottom:14px;" />
 
       <!-- 发货通道 -->
       <div class="yd-form-sec">
@@ -157,8 +158,9 @@
       </div>
 
       <div style="text-align:right;">
+        <el-button v-if="loadError" :loading="loading" @click="open(goodsId, goodsName)">重试加载</el-button>
         <el-button @click="visible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
+        <el-button type="primary" :loading="saving" :disabled="loading || !!loadError || saving" @click="save">保存配置</el-button>
       </div>
     </div>
 
@@ -224,18 +226,38 @@ const goodsName = ref('');
 const cdkTypes = ref([]);
 const diskTypes = { 1: '夸克网盘', 2: '百度网盘', 3: '阿里云盘', 4: '天翼云盘', 5: '迅雷云盘' };
 
-const form = reactive({
+const defaultForm = () => ({
   disk_type: 1, wp_txt: '', cdk_txt: '', xm_cdkname: '',
   cdk_type_id: null, cdk_send_num: 1,
   addendum_state: false, addendum_txt: '', auto_offshelf: 0,
   senior_open: 0, senior_state: false, close_pending_update: false,
   is_show: 0, wp_start_name: '', cdk_start_name: '', cdkChange: false,
   pan_fid: '', share_url: '',   // xy 网盘直选元数据
+  spec: '', spec_type: 0,
 });
-const purchase = reactive({ quantity: 0, time_limit: 0, auto_close: 0 });
-const evidence = reactive({ open: 0, txt: '', images: [] });
-const gift = reactive({ open: 0, disk_type: 1, wp_txt: '', cdk_txt: '', cdk_name: '', cdk_send_num: 1 });
-const cardCfg = reactive({ open: 0, card_mode: 'password_only', card_header: '', password_header: '' });
+const defaultPurchase = () => ({ quantity: 0, time_limit: 0, auto_close: 0 });
+const defaultEvidence = () => ({ open: 0, txt: '', images: [] });
+const defaultGift = () => ({ open: 0, disk_type: 1, wp_txt: '', cdk_txt: '', cdk_name: '', cdk_send_num: 1 });
+const defaultCardCfg = () => ({ open: 0, card_mode: 'password_only', card_header: '', password_header: '' });
+const form = reactive(defaultForm());
+const purchase = reactive(defaultPurchase());
+const evidence = reactive(defaultEvidence());
+const gift = reactive(defaultGift());
+const cardCfg = reactive(defaultCardCfg());
+let loadSeq = 0;
+const loadError = ref('');
+
+function resetForms() {
+  Object.assign(form, defaultForm());
+  Object.assign(purchase, defaultPurchase());
+  Object.assign(evidence, defaultEvidence());
+  Object.assign(gift, defaultGift());
+  Object.assign(cardCfg, defaultCardCfg());
+  specRules.value = [];
+  specRuleId.value = null;
+  specRows.value = [];
+  customForm.value = [];
+}
 
 /* 高级模式 */
 const specRules = ref([]);
@@ -357,19 +379,24 @@ const channel = computed({
 
 const parse = (v, dft) => {
   if (v === undefined || v === null || v === '') return { ...dft };
-  if (typeof v === 'object') return v;
+  if (typeof v === 'object') return { ...dft, ...v };
   try { return { ...dft, ...JSON.parse(v) }; } catch { return { ...dft }; }
 };
 
 async function open(id, name) {
+  const seq = ++loadSeq;
   goodsId.value = id;
   goodsName.value = name;
   visible.value = true;
+  loadError.value = '';
+  resetForms();
   loading.value = true;
   try {
-    cdkTypes.value = await http.get('/card/card_type');
+    const types = await http.get('/card/card_type');
     const d = await http.get(`/product/product/${id}`);
-    const cfg = d.delivery_config;
+    if (seq !== loadSeq) return;
+    cdkTypes.value = Array.isArray(types) ? types : [];
+    const cfg = d?.delivery_config;
     Object.assign(form, {
       disk_type: cfg?.disk_type ?? 1, wp_txt: cfg?.wp_txt || '', cdk_txt: cfg?.cdk_txt || '',
       xm_cdkname: cfg?.xm_cdkname || '', cdk_type_id: cfg?.cdk_type_id ?? null,
@@ -381,29 +408,40 @@ async function open(id, name) {
       wp_start_name: cfg?.wp_start_name || '', cdk_start_name: cfg?.cdk_start_name || '',
       cdkChange: !!cfg?.cdkChange,
       pan_fid: cfg?.pan_fid || '', share_url: cfg?.share_url || '',
+      spec: cfg?.spec || '',
     });
-    Object.assign(purchase, parse(cfg?.purchase_limit, purchase));
-    Object.assign(evidence, parse(cfg?.shipping_evidence, evidence));
+    Object.assign(purchase, parse(cfg?.purchase_limit, defaultPurchase()));
+    Object.assign(evidence, parse(cfg?.shipping_evidence, defaultEvidence()));
     if (!Array.isArray(evidence.images)) evidence.images = [];
-    Object.assign(gift, parse(cfg?.good_comment_gift, gift));
-    Object.assign(cardCfg, parse(cfg?.card_header_config, cardCfg));
+    Object.assign(gift, parse(cfg?.good_comment_gift, defaultGift()));
+    Object.assign(cardCfg, parse(cfg?.card_header_config, defaultCardCfg()));
     // 高级模式回填
-    specRules.value = await http.get('/product/product/get_rule').catch(() => []); // 失败兜底：高级模式模板下拉为空，不阻塞抽屉回填
+    const rules = await http.get('/product/product/get_rule').catch(() => []); // 失败兜底：高级模式模板下拉为空，不阻塞抽屉回填
+    if (seq !== loadSeq) return;
+    specRules.value = Array.isArray(rules) ? rules : [];
     specRows.value = [];
     specRuleId.value = null;
     try {
       const sp = cfg?.spec ? JSON.parse(cfg.spec) : [];
       if (Array.isArray(sp) && sp.length) specRows.value = sp;
     } catch { /* ignore */ }
+    form.spec_type = cfg?.spec_type ?? (specRows.value.length ? 1 : 0);
     customForm.value = Array.isArray(cfg?.custom_form) ? cfg.custom_form.filter((f) => f && f.label) : [];
     if (cfg?.xm_cdkname && cfg?.cdk_type_id == null) {
       const hit = cdkTypes.value.find((t) => t.name === cfg.xm_cdkname);
       if (hit) form.cdk_type_id = hit.id;
     }
-  } finally { loading.value = false; }
+  } catch (e) {
+    if (seq === loadSeq) loadError.value = String(e?.message || e || '加载失败');
+  } finally {
+    if (seq === loadSeq) loading.value = false;
+  }
 }
 
 async function save() {
+  if (loading.value || saving.value || loadError.value) return;
+  const seq = loadSeq;
+  const id = goodsId.value;
   // P0.3 发货内容违禁词预检（警示不阻断）：网盘文案将原样发给买家，高危词易触发平台处罚
   if (form.wp_txt && form.wp_txt.trim()) {
     try {
@@ -428,10 +466,11 @@ async function save() {
       return;
     }
   }
+  if (seq !== loadSeq || !visible.value) return;
   saving.value = true;
   try {
     const res = await http.post('/product/product/0', {
-      goods_id: goodsId.value,
+      goods_id: id,
       ...form,
       senior_state: !!form.senior_open,
       pan_fid: form.pan_fid || '',
@@ -444,6 +483,7 @@ async function save() {
       // 用户可删除字段来清空；关闭开关只影响买家端是否展示
       custom_form: customForm.value.filter((f) => f.label),
     });
+    if (seq !== loadSeq) return;
     ElMessage.success('发货配置已保存');
     // 引擎卡同步结果提示（无规则=人工/Mode B 品属正常，静默）
     if (res?.card_sync?.ok) {

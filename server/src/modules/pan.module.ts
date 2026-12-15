@@ -131,24 +131,42 @@ export class PanService {
     let cookie = '';
     try {
       cookie = await original;
+    } catch (e: any) {
+      throw this.wrapErr(e, false);
+    }
+    try {
       return (await request(cookie)).data;
     } catch (e: any) {
-      if (e?.response?.status !== 401 || !cookie) throw this.wrapErr(e);
+      if (e?.response?.status !== 401 || !cookie) throw this.wrapErr(e, true);
       // 只失效实际被拒绝的会话；并发 401 不清除已经刷新的会话。
       try {
         const current = await this.conf();
         if (current.baseUrl !== baseUrl || current.password !== password) throw e;
         if (this.session?.cookie === original) this.session = null;
-        return (await request(await this.ensureSession(baseUrl, password))).data;
       } catch (retryError: any) {
-        throw this.wrapErr(retryError);
+        if (retryError?.response?.status === 401) throw this.wrapErr(retryError, true);
+        throw this.wrapErr(retryError, false);
       }
+      let retryCookie = '';
+      try { retryCookie = await this.ensureSession(baseUrl, password); }
+      catch (loginError: any) { throw this.wrapErr(loginError, false); }
+      try { return (await request(retryCookie)).data; }
+      catch (retryError: any) { throw this.wrapErr(retryError, true); }
     }
   }
 
-  private wrapErr(e: any): HttpException {
+  /** requestPhase=false 表示登录/配置阶段失败，业务请求一定尚未发出。 */
+  private wrapErr(e: any, requestPhase = true): HttpException {
+    const status = Number(e?.response?.status) || undefined;
+    const code = String(e?.code || '');
+    // 仅明确的“连接未建立/服务端明确拒绝”视为确定未执行；超时、断连和 5xx 都可能已处理。
+    const definitelyNotSent = !requestPhase || (!!status && status < 500 && status !== 408) ||
+      ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code);
+    const uncertain = requestPhase && !definitelyNotSent;
     if (e?.code === 'ECONNREFUSED' || e?.code === 'ETIMEDOUT' || e?.code === 'ENOTFOUND' || !e?.response) {
-      return new HttpException('网盘连接器离线——请先启动 xy 控制台（网页控制台.bat）', HttpStatus.BAD_REQUEST);
+      const ex = new HttpException('网盘连接器离线——请先启动 xy 控制台（网页控制台.bat）', HttpStatus.BAD_REQUEST);
+      (ex as any).xyError = { uncertain, code: code || 'NO_RESPONSE', status, requestPhase };
+      return ex;
     }
     // xy 的错误体 {error: 机器码, detail: 人话}——detail 优先，避免用户只看到 "duplicate_name" 这种码
     const d = e?.response?.data;
@@ -157,7 +175,9 @@ export class PanService {
       const n = Object.keys(d?.duplicates || {}).length;
       msg = `有 ${n} 件商品7天内已发布过（自动跳过重复，其余继续）。如确要重发请勾选「强制发布」`;
     }
-    return new HttpException(String(msg).slice(0, 200), e?.response?.status === 409 ? 409 : HttpStatus.BAD_REQUEST);
+    const ex = new HttpException(String(msg).slice(0, 200), e?.response?.status === 409 ? 409 : HttpStatus.BAD_REQUEST);
+    (ex as any).xyError = { uncertain, code: code || 'HTTP_ERROR', status, requestPhase };
+    return ex;
   }
 
   /** 合并健康状态：xy 在线 + 夸克登录态 */

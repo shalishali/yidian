@@ -19,9 +19,11 @@ async function bootstrap() {
   });
   // 素材静态目录（M1：__dirname 定位，不再依赖 cwd；H3：白名单外文件本就不可落盘）
   app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d' }));
+  const host = String(process.env.HOST || '127.0.0.1').trim() || '127.0.0.1';
   const port = Number(process.env.PORT || 3001);
-  await app.listen(port);
-  console.log(`[yidian] API 服务已启动: http://127.0.0.1:${port}/adminapi`);
+  await app.listen(port, host);
+  const displayHost = host.includes(':') ? `[${host}]` : host;
+  console.log(`[yidian] API 服务已启动: http://${displayHost}:${port}/adminapi（监听 ${host}:${port}）`);
   // 审查修复(P0): 不再打印默认口令到日志——seed 只在库为空时建默认号，且日志常被收集
 }
 bootstrap();

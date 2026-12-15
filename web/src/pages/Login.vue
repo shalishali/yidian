@@ -56,7 +56,7 @@
         </el-button>
       </el-form>
       <div style="margin-top:18px;color:#9A9EB8;font-size:12px;text-align:center;">
-        默认账号 admin / 123456
+        登录凭据由管理员提供
       </div>
     </div>
   </div>

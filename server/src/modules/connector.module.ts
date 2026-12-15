@@ -12,9 +12,8 @@ import { LogService, LogModule } from './log.service';
  * 闲鱼连接层 · 授权服务（M3）
  *
  * 说明：真实闲鱼扫码授权需要 mtop 协议实现（参考 XianYuAssistant）。
- * 当前为「模拟模式」：生成二维码票据后按时间轴推进状态——
- *   0~15s 待扫码 → 15~45s 已扫码待确认 → 45s 后授权成功入库店铺。
- * 接口契约与真实实现一致，后续替换内部实现即可。
+ * 当前模块尚未接入真实授权，仅保留接口形状并明确标记 simulated/disabled：
+ * 不推进授权状态、不创建店铺、不联网、不影响真实店铺。
  */
 interface QrTicket {
   ticket: string;
@@ -57,51 +56,44 @@ export class ConnectorService {
     return 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
   }
 
-  /** 生成扫码授权二维码 */
+  /** 生成演示票据（模拟模块已禁用，二维码不可用于真实授权） */
   async newQr(shopName: string) {
     const ticket = 'qr_' + randomId();
     this.tickets.set(ticket, { ticket, shopName: shopName || '新店铺', createdAt: Date.now() });
-    return { ticket, qr: this.qrSvg(ticket), state: 0, state_name: '待扫码' };
+    return {
+      ticket, qr: this.qrSvg(ticket), state: 0,
+      state_name: '模拟模块已禁用：未接入真实闲鱼扫码授权，不会创建店铺',
+      simulated: true, disabled: true,
+    };
   }
 
-  /** 轮询扫码状态（时间轴模拟） */
+  /** 轮询扫码状态（禁用模拟，不会创建假在线店铺） */
   async status(ticket: string) {
     const t = this.tickets.get(ticket);
     if (!t) throw new HttpException('票据不存在或已过期', HttpStatus.BAD_REQUEST);
-    const elapsed = Date.now() - t.createdAt;
-    let state = 0, stateName = '待扫码';
-    if (t.shop) { state = 2; stateName = '授权成功'; }
-    else if (elapsed >= 45_000) {
-      // 授权成功 → 建店入池
-      const zhanghu = 'xy_' + randomId().slice(0, 10);
-      const shop = await this.shopRepo.save(this.shopRepo.create({
-        name: t.shopName, zhanghu, status: 1, online: 1,
-        cookieJson: JSON.stringify({ simulated: true, issuedAt: new Date().toISOString() }),
-        tokenJson: JSON.stringify({ _m_h5_tk: 'sim_' + randomId(), ws_token: 'sim_' + randomId() }),
-        expiredAt: new Date(Date.now() + 30 * 60000).toISOString(),
-        lastHeartAt: new Date().toISOString(),
-      }));
-      t.shop = { id: shop.id, zhanghu: shop.zhanghu, name: shop.name };
-      state = 2; stateName = '授权成功';
-      await this.logs.add('系统', `店铺「${shop.name}」扫码授权成功（模拟）`, 1, shop.zhanghu);
-    } else if (elapsed >= 15_000) { state = 1; stateName = '已扫码，等待确认'; }
-    return { ticket, state, state_name: stateName, shop: t.shop || null };
+    return {
+      ticket, state: 0,
+      state_name: '模拟模块已禁用：未接入真实闲鱼扫码授权，不会创建店铺',
+      shop: null, simulated: true, disabled: true,
+    };
   }
 
-  /** 各店铺连接健康 */
+  /** 各店铺连接健康（无真实会话数据时明确返回 unknown/null） */
   async health() {
     const shops = await this.shopRepo.find();
-    return shops.map((s, i) => {
-      const base = 12 + ((s.id * 7 + i * 13) % 18); // 12~29 分钟
-      return {
-        id: s.id, name: s.name, zhanghu: s.zhanghu,
-        online: s.online,
-        cookie_remain_min: s.online ? base : 0,
-        token_remain_min: s.online ? 60 + base * 4 : 0,
-        ws_alive: !!s.online,
-        last_heart_at: s.lastHeartAt,
-      };
-    });
+    return shops.map((s) => ({
+      id: s.id, name: s.name, zhanghu: s.zhanghu,
+      online: s.online,
+      online_verified: false,
+      cookie_remain_min: null,
+      token_remain_min: null,
+      ws_alive: null,
+      cookie_status: 'unknown',
+      token_status: 'unknown',
+      last_heart_at: s.lastHeartAt || null,
+      simulated: true,
+      disabled: true,
+    }));
   }
 }
 

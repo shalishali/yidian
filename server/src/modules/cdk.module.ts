@@ -5,9 +5,10 @@ import {
 import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, In, DataSource } from 'typeorm';
 import { Raw } from 'typeorm';
-import { CdkType, CdkCard, OperationLog, NotifyConfig } from '../database/entities';
+import { CdkType, CdkCard, OperationLog, NotifyConfig, XyOrder } from '../database/entities';
 import { LogService, LogModule } from './log.service';
 import { PushService, PushModule } from './push.module';
+import { withDbTransaction } from '../common/tx-lock';
 
 @Injectable()
 export class CdkService {
@@ -128,21 +129,24 @@ export class CdkService {
   }
 
   async voidCard(id: number, adminId: number) {
+    const upd = await this.cardRepo.createQueryBuilder()
+      .update(CdkCard).set({ status: 2 })
+      .where('id = :id AND status IN (0, 2)', { id }).execute();
     const c = await this.cardRepo.findOne({ where: { id } });
     if (!c) throw new HttpException('卡密不存在', HttpStatus.BAD_REQUEST);
     if (c.status === 1) throw new HttpException('已使用的卡密不可作废', HttpStatus.BAD_REQUEST);
-    c.status = 2;
-    await this.cardRepo.save(c);
+    if (!upd.affected) return '已作废';
     await this.logs.add('卡卷', `作废卡密 ${c.cardNo}`, 1, `type=${c.typeName}`, adminId);
     return '已作废';
   }
 
   async voidBatch(ids: number[], adminId: number) {
-    const cards = await this.cardRepo.find({ where: { id: In(ids || []) } });
-    let n = 0;
-    for (const c of cards) {
-      if (c.status !== 1) { c.status = 2; await this.cardRepo.save(c); n++; }
-    }
+    const unique = [...new Set((ids || []).map(Number).filter(Number.isInteger))];
+    if (!unique.length) return { voided: 0 };
+    const upd = await this.cardRepo.createQueryBuilder()
+      .update(CdkCard).set({ status: 2 })
+      .where('id IN (:...ids) AND status IN (0, 2)', { ids: unique }).execute();
+    const n = upd.affected || 0;
     await this.logs.add('卡卷', `批量作废 ${n} 张`, 1, '', adminId);
     return { voided: n };
   }
@@ -152,6 +156,7 @@ export class CdkService {
     const where: any = {};
     if (q.type_id) where.typeId = Number(q.type_id);
     if (q.status !== undefined && q.status !== '' && q.status !== 'ALL') where.status = Number(q.status);
+    if (q.keyword) where.cardNo = Raw((alias) => `${alias} LIKE :kw`, { kw: `%${String(q.keyword)}%` });
     const list = await this.cardRepo.find({ where, order: { id: 'ASC' } });
     const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`; // CSV 引号转义，防逗号/引号破行
     const head = '卡号,密码,状态,使用订单,使用时间\n';
@@ -168,10 +173,11 @@ export class CdkService {
    * 事务内挑选未用卡 + 条件 UPDATE（仅 status=0 才置已用）+ affected 校验，
    * 并发双请求不会拿到同一批卡；竞争失败整体回滚。
    */
-  async takeCards(typeId: number, num: number, orderId: string): Promise<{ ok: boolean; cards: CdkCard[]; remain: number }> {
+  async takeCards(typeId: number, num: number, orderId: string, attemptId: string): Promise<{ ok: boolean; cards: CdkCard[]; remain: number }> {
+    if (!attemptId) throw new Error('takeCards requires attemptId');
     let result: { ok: boolean; cards: CdkCard[]; remain: number };
     try {
-      result = await this.dataSource.transaction(async (em) => {
+      result = await withDbTransaction(() => this.dataSource.transaction(async (em) => {
         const unused = await em.find(CdkCard, { where: { typeId, status: 0 }, order: { id: 'ASC' }, take: num });
         if (unused.length < num) {
           return { ok: false, cards: [] as CdkCard[], remain: unused.length };
@@ -179,7 +185,7 @@ export class CdkService {
         const ids = unused.map((c) => c.id);
         const upd = await em.createQueryBuilder()
           .update(CdkCard)
-          .set({ status: 1, usedOrderId: orderId, usedAt: new Date().toISOString() })
+          .set({ status: 1, usedOrderId: orderId, usedAttemptId: attemptId, usedAt: new Date().toISOString() })
           .where('id IN (:...ids) AND status = 0', { ids })
           .execute();
         if ((upd.affected || 0) !== num) {
@@ -187,7 +193,7 @@ export class CdkService {
         }
         const remain = await em.count(CdkCard, { where: { typeId, status: 0 } });
         return { ok: true, cards: unused, remain };
-      });
+      }));
     } catch (e: any) {
       if (String(e?.message) === 'CONCURRENT_TAKE') {
         const remain = await this.cardRepo.count({ where: { typeId, status: 0 } });
@@ -215,13 +221,23 @@ export class CdkService {
    * 条件 UPDATE（仅 usedOrderId 匹配且 status=1 才回置 0），并发安全；
    * 返回退还张数。网盘通道无卡可退，调用方自行判断。
    */
-  async returnCards(orderId: string): Promise<number> {
-    const upd = await this.cardRepo.createQueryBuilder()
-      .update(CdkCard)
-      .set({ status: 0, usedOrderId: '', usedAt: '' })
-      .where('usedOrderId = :oid AND status = 1', { oid: orderId })
-      .execute();
-    const n = upd.affected || 0;
+  async returnCards(orderId: string, attemptId: string): Promise<number> {
+    if (!attemptId) throw new Error('returnCards requires attemptId');
+    const isGift = orderId.endsWith(':gift');
+    const baseOrderId = isGift ? orderId.slice(0, -5) : orderId;
+    const n = await withDbTransaction(() => this.dataSource.transaction(async (em) => {
+      // 只有仍处于 sending 的当前 attempt 可退卡；成功落库或已切换 attempt 后不可追退。
+      const order = await em.findOne(XyOrder, { where: { orderId: baseOrderId } });
+      const active = isGift
+        ? order?.giftState === 'sending' && order?.giftAttemptId === attemptId
+        : order?.deliveryState === 'sending' && order?.deliveryAttemptId === attemptId;
+      if (!active) return 0;
+      const upd = await em.createQueryBuilder().update(CdkCard)
+        .set({ status: 0, usedOrderId: '', usedAttemptId: null, usedAt: '' })
+        .where('usedOrderId = :oid AND usedAttemptId = :aid AND status = 1', { oid: orderId, aid: attemptId })
+        .execute();
+      return upd.affected || 0;
+    }));
     if (n) await this.logs.add('系统', `退卡 ${n} 张回库存（订单 ${orderId.slice(-6)} 发货失败回滚）`, 1);
     return n;
   }

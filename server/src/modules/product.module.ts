@@ -27,6 +27,68 @@ export class ProductService {
     private pan: PanService,
   ) {}
 
+  private keyedLocks = new Map<string, Promise<void>>();
+
+  private async withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.keyedLocks.get(key) || Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const tail = prev.then(() => gate);
+    this.keyedLocks.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.keyedLocks.get(key) === tail) this.keyedLocks.delete(key);
+    }
+  }
+
+  /** 完整分页读取；存在分页元数据时校验每页字段与总数，截断或格式异常一律抛错 */
+  private async fetchAllEngineRows(
+    label: string,
+    path: string,
+    pageSize: number,
+    pick: (r: any) => any[] | null,
+  ): Promise<any[]> {
+    const rows: any[] = [];
+    let expectedTotal: number | null = null;
+    let expectedPages: number | null = null;
+    for (let page = 1; page <= 10_000; page++) {
+      const r: any = await this.pan.callXy('get', `${path}?page=${page}&page_size=${pageSize}`, undefined, 30_000);
+      if (r && !Array.isArray(r) && (r.success === false || r.error)) {
+        throw new Error(`${label}接口错误：${String(r.error || 'success=false').slice(0, 120)}`);
+      }
+      const list = pick(r);
+      if (!list) throw new Error(`${label}接口响应格式无效`);
+      const paged = !!r && !Array.isArray(r) && (r.total !== undefined || r.total_pages !== undefined);
+      if (!paged) {
+        if (page > 1) throw new Error(`${label}分页响应缺失`);
+        return list;
+      }
+      const cur = Number(r.page);
+      const ps = Number(r.page_size);
+      const total = Number(r.total);
+      const totalPages = r.total_pages !== undefined ? Number(r.total_pages) : Math.ceil(total / ps);
+      if (cur !== page || ps !== pageSize || !Number.isSafeInteger(total) || total < 0
+        || !Number.isSafeInteger(totalPages) || totalPages < 0 || totalPages > 10_000) {
+        throw new Error(`${label}第 ${page} 页分页字段无效`);
+      }
+      if (expectedTotal === null) { expectedTotal = total; expectedPages = totalPages; }
+      else if (total !== expectedTotal || totalPages !== expectedPages) {
+        throw new Error(`${label}分页信息前后不一致`);
+      }
+      const count = Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize));
+      if (list.length !== count) throw new Error(`${label}第 ${page} 页条数异常（预期 ${count}，实际 ${list.length}）`);
+      rows.push(...list);
+      if (page >= totalPages) {
+        if (rows.length !== total) throw new Error(`${label}分页结果不完整（${rows.length}/${total}）`);
+        return rows;
+      }
+    }
+    throw new Error(`${label}分页超过读取上限`);
+  }
+
   /** 页签统计：1出售中 2已下架 4已售罄 5已配置发货 6未配置发货 7定时上架 */
   async typeHeader(q: any) {
     const products = await this.filterBase(q).getMany();
@@ -264,45 +326,58 @@ export class ProductService {
    *  保存发货配置时自动调用：查该商品规则 → send_card card_id → PUT 全量卡。
    *  引擎 PUT /api/v1/cards/{id} 是全量语义（必须带 name+type），文本一字不改跟随预设（含用户手动保留的百度链）。 */
   private async syncEngineCardText(goodsId: string, wpTxt: string) {
-    const text = String(wpTxt || '').trim();
-    if (!text) return { ok: false, reason: '发货文案为空，跳过同步' };
-    // 拉规则（分页，引擎 page_size=100；空/非数组回包视为无效）
-    const rules: any[] = [];
-    let page = 1, totalPages = 1;
-    do {
-      const r: any = await this.pan.callXy('get', `/api/yd/automation-rules?page=${page}&page_size=100`, undefined, 30_000);
-      const list = r?.rules || r?.data || (Array.isArray(r) ? r : []);
-      if (!Array.isArray(list) || !list.length) break;
-      rules.push(...list);
-      totalPages = Number(r?.total_pages || 1) || 1;
-      page += 1;
-    } while (page <= totalPages && rules.length < 500);
+    const text = String(wpTxt ?? '');
+    let rules: any[];
+    try {
+      rules = await this.fetchAllEngineRows('引擎规则', '/api/yd/automation-rules', 100,
+        (r) => Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : (Array.isArray(r?.rules) ? r.rules : null)));
+    } catch (e: any) {
+      return { ok: false, reason: `规则读取失败：${String(e?.message || e).slice(0, 160)}` };
+    }
     const cardIds = new Set<number>();
     for (const ru of rules) {
       if (String(ru?.item_id || '') !== String(goodsId)) continue;
       for (const a of (ru.actions || [])) {
-        if (a?.action_type === 'send_card' && a?.card_id) cardIds.add(Number(a.card_id));
+        if (a?.action_type === 'send_card' && a?.card_id) {
+          const cid = Number(a.card_id);
+          if (Number.isSafeInteger(cid) && cid > 0) cardIds.add(cid);
+        }
       }
     }
     if (!cardIds.size) return { ok: false, reason: '该商品无引擎规则（人工/Mode B/未上架）' };
-    // 拉卡全量字段
-    const cardsRaw: any = await this.pan.callXy('get', '/api/yd/cards?page_size=500', undefined, 20_000);
-    const cards = Array.isArray(cardsRaw) ? cardsRaw : (cardsRaw?.cards || cardsRaw?.data || []);
-    const byId = new Map<number, any>();
-    for (const c of (Array.isArray(cards) ? cards : [])) byId.set(Number(c?.id), c);
     const done: number[] = [];
+    const failed: number[] = [];
+    const missing: number[] = [];
+    const errors: string[] = [];
     for (const cid of cardIds) {
-      const card = byId.get(cid);
-      if (!card) continue; // 卡已不存在 → 跳过
-      await this.pan.callXy('put', `/api/yd/cards/${cid}`, { ...card, text_content: String(wpTxt || '') }, 20_000);
-      done.push(cid);
+      try {
+        const exists = await this.withKeyLock(`engine-card:${cid}`, async () => {
+          const cards = await this.fetchAllEngineRows('引擎卡', '/api/yd/cards', 100,
+            (r) => Array.isArray(r) ? r : (Array.isArray(r?.cards) ? r.cards : (Array.isArray(r?.data) ? r.data : null)));
+          const card = cards.find((c: any) => Number(c?.id) === cid);
+          if (!card) return false;
+          await this.pan.callXy('put', `/api/yd/cards/${cid}`, { ...card, text_content: text }, 20_000);
+          return true;
+        });
+        if (exists) done.push(cid);
+        else { missing.push(cid); errors.push(`卡 #${cid} 不存在`); }
+      } catch (e: any) {
+        failed.push(cid);
+        errors.push(`卡 #${cid} 写入失败：${String(e?.message || e).slice(0, 120)}`);
+      }
     }
-    if (!done.length) return { ok: false, reason: `规则卡 ${[...cardIds].join(',')} 在引擎中不存在` };
+    if (errors.length) {
+      return { ok: false, reason: errors.join('；').slice(0, 300), card_ids: done, failed_card_ids: failed, missing_card_ids: missing };
+    }
     return { ok: true, card_ids: done };
   }
 
   async saveDelivery(body: any) {
     const goodsId = String(body.goods_id || '');
+    return this.withKeyLock(`delivery:${goodsId}`, () => this.saveDeliveryLocked(goodsId, body));
+  }
+
+  private async saveDeliveryLocked(goodsId: string, body: any) {
     const p = await this.productRepo.findOne({ where: { goodsId } });
     if (!p) throw new HttpException('商品不存在', HttpStatus.BAD_REQUEST);
     let cfg = await this.cfgRepo.findOne({ where: { goodsId } });
@@ -342,17 +417,20 @@ export class ProductService {
     if (body.pan_fid !== undefined) cfg.panFid = String(body.pan_fid || '');
     if (body.share_url !== undefined) cfg.shareUrl = String(body.share_url || '');
     await this.cfgRepo.save(cfg);
-    // 发货文案自动同步到引擎卡（Mode A 实际发货内容）。
-    // v2: 后台执行不阻塞响应——同步要拉全量规则+卡(引擎忙时可超 30s), 保存本身 1s 内完成;
-    //     结果写操作日志, 用户无需等待。前端 card_sync 始终返回 {ok:false, reason:'后台执行中'}(仅提示用)。
-    void this.syncEngineCardText(goodsId, cfg.wpTxt)
-      .then(r => this.logs.add('商品', `引擎卡同步「${p.storeName}」`, r.ok ? 1 : 0,
-        r.ok ? `goods_id=${goodsId} 引擎卡已同步 #${r.card_ids.join(',')}` : `goods_id=${goodsId} 未同步：${r.reason}`))
-      .catch(e => this.logs.add('商品', `引擎卡同步「${p.storeName}」`, 0,
-        `goods_id=${goodsId} 同步异常：${String(e?.message || e).slice(0, 160)}`));
+    // 发货文案同步到引擎卡（Mode A 实际发货内容）：必须等待并返回真实结果。
+    let cardSync: any;
+    try {
+      cardSync = await this.syncEngineCardText(goodsId, cfg.wpTxt);
+    } catch (e: any) {
+      cardSync = { ok: false, reason: `引擎卡同步异常：${String(e?.message || e).slice(0, 160)}` };
+    }
+    await this.logs.add('商品', `引擎卡同步「${p.storeName}」`, cardSync.ok ? 1 : 0,
+      cardSync.ok
+        ? `goods_id=${goodsId} 引擎卡已同步 #${(cardSync.card_ids || []).join(',')}`
+        : `goods_id=${goodsId} 未同步：${String(cardSync.reason || '未知原因').slice(0, 160)}`);
     await this.logs.add('商品', `保存发货配置「${p.storeName}」`, 1,
-      `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}；引擎卡同步已转后台执行`);
-    return { ...this.cfgOut(cfg), card_sync: { ok: true, reason: '后台执行中，结果见操作日志' } };
+      `goods_id=${goodsId} 通道=${cfg.diskType > 0 ? '网盘' + DISK_TYPES[cfg.diskType] : '卡卷'}；引擎卡同步${cardSync.ok ? '成功' : '失败'}`);
+    return { ...this.cfgOut(cfg), card_sync: cardSync };
   }
 
   /* ---------- 免拼/小刀 ---------- */

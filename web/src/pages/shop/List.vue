@@ -146,19 +146,27 @@ const mtopGenerating = ref(false);
 const mtopError = ref('');
 let mtopTimer = null;
 let mtopCdTimer = null;
+let mtopFallbackTimer = null;
 let mtopFallbackRetried = false;
+let mtopAlive = true;
 
 async function loadMtop() {
-  try { mtop.value = await http.get('/ydisks/mtop/status'); } catch { /* ignore */ }
+  if (!mtopAlive) return;
+  try {
+    const d = await http.get('/ydisks/mtop/status');
+    if (!mtopAlive) return;
+    mtop.value = d;
+  } catch { /* ignore */ }
 }
 
 function stopMtopTimers() {
   if (mtopTimer) { clearInterval(mtopTimer); mtopTimer = null; }
   if (mtopCdTimer) { clearInterval(mtopCdTimer); mtopCdTimer = null; }
+  if (mtopFallbackTimer) { clearTimeout(mtopFallbackTimer); mtopFallbackTimer = null; }
 }
 
 async function mtopLogin() {
-  if (mtopLoading.value) return;
+  if (!mtopAlive || mtopLoading.value) return;
   mtopLoading.value = true;
   mtopGenerating.value = true;
   mtopError.value = '';
@@ -167,6 +175,7 @@ async function mtopLogin() {
     // 不再按令牌状态拦截：令牌活着≠网页会话活着（pc.* 编辑/详情接口需完整会话），
     // 「重新扫码」入口就是为强刷会话准备的，永远允许出码。
     const d = await http.get('/ydisks/mtop/login', { timeout: 90000 });
+    if (!mtopAlive) return;
     if (!d) {
       mtopError.value = 'xy 代理无响应（mtop agent 可能未启动或超时），请确认 xy 控制台在线后重试';
       return;
@@ -177,7 +186,10 @@ async function mtopLogin() {
     }
     if (!d.codeContent && d.note && String(d.note).includes('兜底') && !mtopFallbackRetried) {
       mtopFallbackRetried = true;
-      setTimeout(() => mtopLogin(), 1500);
+      mtopFallbackTimer = setTimeout(() => {
+        mtopFallbackTimer = null;
+        if (mtopAlive) mtopLogin();
+      }, 1500);
       return;
     }
     mtopFallbackRetried = false;
@@ -188,14 +200,20 @@ async function mtopLogin() {
     if (mtopCode.value) {
       mtopGenerating.value = false;
       await nextTick();
+      if (!mtopAlive) return;
       const QR = (await import('qrcode')).default;
+      if (!mtopAlive) return;
       const el = qrCanvas.value;
       if (!el) throw new Error('二维码画布未挂载');
       await QR.toCanvas(el, mtopCode.value,
         { width: 560, margin: 2, color: { dark: '#000000ff', light: '#ffffffff' } });
+      if (!mtopAlive) return;
     }
+    if (!mtopAlive) return;
     mtopTimer = setInterval(async () => {
+      if (!mtopAlive) { stopMtopTimers(); return; }
       await loadMtop();
+      if (!mtopAlive) return;
       if (mtop.value.loggedIn) {
         stopMtopTimers();
         mtopQr.value = '';
@@ -205,6 +223,7 @@ async function mtopLogin() {
       }
     }, 3000);
     mtopCdTimer = setInterval(() => {
+      if (!mtopAlive) { stopMtopTimers(); return; }
       mtopCountdown.value -= 1;
       if (mtopCountdown.value <= 0) {
         if (!mtop.value.loggedIn && (mtopQr.value || mtopCode.value)) mtopLogin();
@@ -232,5 +251,8 @@ onMounted(async () => {
   loadMtop();
   loadYushops();
 });
-onUnmounted(() => stopMtopTimers());
+onUnmounted(() => {
+  mtopAlive = false;
+  stopMtopTimers();
+});
 </script>

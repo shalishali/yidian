@@ -5,6 +5,7 @@ import { InjectRepository, TypeOrmModule } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { XyOrder, Product, DeliveryConfig, BasicConfig } from '../database/entities';
 import { PanService, PanModule } from './pan.module';
+import { withDbTransaction } from '../common/tx-lock';
 import { Public } from '../common/index';
 import { EngineService, EngineModule } from './engine.module';
 import { PushService, PushModule } from './push.module';
@@ -33,6 +34,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   private orderTimer: any = null;
   private itemTimer: any = null;
   private running = false;
+  private lastSyncAlertAt = 0;
   private itemSync: Promise<{ synced: number }> | null = null;
   private nickSync: Promise<number> | null = null;
   private lastNickSyncAt = 0;
@@ -82,21 +84,45 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     let synced = 0, fresh = 0;
     try {
-      // 翻页拉取（每页 20，最多 15 页 = 300 单）
-      const all: any[] = [];
-      let engineTotal = 0;
-      for (let page = 1; page <= 15; page++) {
-        const d: any = await this.pan.callXy('get', `/api/yd/orders?page=${page}&page_size=20`);
-        if (page === 1) engineTotal = Number(d?.total) || 0;
-        const list = Array.isArray(d?.data) ? d.data : [];
-        all.push(...list);
-        if (list.length < 20 || all.length >= (d?.total || 0)) break;
+      // 完整翻页拉取（每页 20）。旧实现固定 15 页，超过 300 单后最早的订单永远无法同步。
+      // 页数上限只作失控保护；未确认拉全时明确记录为不完整，绝不静默当作全量。
+      const PAGE_SIZE = 20;
+      const MAX_PAGES = Math.max(1, Number(process.env.YDISKS_ORDER_MAX_PAGES || 500));
+      const byId = new Map<string, any>();
+      let engineTotal: number | null = null;
+      let complete = false;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const d: any = await this.pan.callXy('get', `/api/yd/orders?page=${page}&page_size=${PAGE_SIZE}`);
+        if (!d || typeof d !== 'object' || !Array.isArray(d.data)) {
+          throw new Error(`订单同步第 ${page} 页响应格式异常`);
+        }
+        if (d.total !== undefined && d.total !== null) {
+          const total = Number(d.total);
+          if (!Number.isFinite(total) || total < 0) throw new Error(`订单同步第 ${page} 页 total 非法`);
+          if (engineTotal === null || total > engineTotal) engineTotal = total;
+        }
+        const list = d.data as any[];
+        let freshOnPage = 0;
+        for (const o of list) {
+          const id = String(o?.order_id || o?.orderId || '');
+          if (!id) continue;
+          if (!byId.has(id)) { byId.set(id, o); freshOnPage++; }
+        }
+        if (engineTotal !== null && byId.size >= engineTotal) { complete = true; break; }
+        if (list.length === 0) { complete = engineTotal === null || byId.size >= engineTotal; break; }
+        if (list.length < PAGE_SIZE) { complete = engineTotal === null || byId.size >= engineTotal; break; }
+        if (freshOnPage === 0) throw new Error(`订单同步第 ${page} 页无进展，疑似分页参数被忽略`);
+        if (page === MAX_PAGES) break;
+        if (engineTotal === null && list.length >= PAGE_SIZE) continue;
       }
-      // 截断告警: 引擎订单总数超过拉取上限时最早的旧单不会同步——记日志+推送，不再静默漏单
-      if (engineTotal > all.length) {
-        const msg = `引擎订单 ${engineTotal} 单 > 本次同步 ${all.length} 单，最早 ${engineTotal - all.length} 单未同步`;
-        await this.logs.add('系统', '⚠ 订单同步截断', 0, msg);
-        this.push.send('⚠ 订单同步截断', msg).catch(() => {});
+      const all = Array.from(byId.values());
+      if (!complete || (engineTotal !== null && all.length < engineTotal)) {
+        const msg = `引擎订单至少 ${engineTotal ?? '未知'} 单，本次仅拉取 ${all.length} 单（页数上限 ${MAX_PAGES} 或分页不一致）；较早订单可能未同步`;
+        if (Date.now() - this.lastSyncAlertAt > 3600_000) {
+          this.lastSyncAlertAt = Date.now();
+          await this.logs.add('系统', '⚠ 订单同步不完整', 0, msg);
+          this.push.send('⚠ 订单同步不完整', msg).catch(() => {});
+        }
       }
       for (const o of all) {
         const orderId = String(o.order_id || o.orderId || '');
@@ -138,6 +164,7 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
         }
         row.isBargain = Number(o.is_bargain) ? 1 : (row.isBargain || 0);
         row.isReal = 1;  // 同步来源即真实订单
+        // 账号归属以引擎返回的 cookie_id 为准；只有源缺失时才保留旧值/回退。
         row.shopNick = String(o.cookie_id || row.shopNick || 'ydisks');
         row.createTime = created || row.createTime;
         row.sendTime = row.sendTime || (row.orderStatus >= 2 ? (o.updated_at || created) : null);
@@ -367,16 +394,22 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
       //    引擎自己分页拉全并返回 success/total_count —— 这是可验证的权威名单，
       //    可以安全地"按缺项下架"（闲鱼 App 手动下架/违规移除的商品会自然消失）。
       //    不依赖 mtop 通道（mtop 登录态频繁被平台风控踢掉）。
+      // 只有【所有】账号都成功拿到非空平台名单，合并后的引擎列表才可当作权威。
+      // 旧逻辑某个账号成功就把全局标为权威，另一个账号刷新失败时会把它的商品误下架。
       let engineAuthoritative = false;
       try {
         const acc: any = await this.pan.callXy('get', '/api/yd/accounts', undefined, 30_000).catch(() => null);
         const accIds = Array.isArray(acc?.data) ? acc.data : (Array.isArray(acc) ? acc : []);
-        for (const cid of accIds.slice(0, 5)) {
+        let succeeded = 0;
+        let failed = accIds.length === 0 ? 1 : 0;
+        for (const cid of accIds) {
           const r: any = await this.pan.callXy('post', '/api/yd/items/get-all-from-account',
             { cookie_id: String(cid) }, 120_000).catch(() => null);
           // total_count>0 防止"账号异常返回空名单"被当成权威（空名单会误下架全店）
-          if (r?.success === true && Number(r?.total_count) > 0) engineAuthoritative = true;
+          if (r?.success === true && Number(r?.total_count) > 0) succeeded++;
+          else failed++;
         }
+        engineAuthoritative = accIds.length > 0 && failed === 0 && succeeded === accIds.length;
       } catch { /* 引擎刷新失败 → 走 mtop 回退 */ }
       if (engineAuthoritative) {
         const d: any = await this.pan.callXy('get', '/api/yd/items', undefined, 60_000);
@@ -506,13 +539,13 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
           .filter((x: any) => Array.isArray(x.actions) && x.actions.some((a: any) => a?.enabled === true && a.action_type === 'send_card' && Number(a.card_id) > 0))
           .map((x: any) => String(x.item_id || '')).filter(Boolean))];
         // 规则集合原子替换, 避免清零后失败留下半同步状态。
-        await this.productRepo.manager.transaction(async (tx) => {
+        await withDbTransaction(() => this.productRepo.manager.transaction(async (tx) => {
           await tx.createQueryBuilder().update(Product).set({ ydisksRule: 0 }).execute();
           if (ruled.length) {
             await tx.createQueryBuilder().update(Product).set({ ydisksRule: 1 })
               .where('goodsId IN (:...ids)', { ids: ruled }).execute();
           }
-        });
+        }));
       } catch (e: any) {
         await this.logs.add('系统', `Ydisks 规则覆盖标记同步失败：${String(e?.message || e).slice(0, 80)}`, 0);
       }
@@ -557,6 +590,31 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
     await this.basicRepo.save(row);
   }
 
+  /** 完整取回自动发货规则；分页元数据或 ID 不完整时抛错，调用方不得据此切换执行器。 */
+  private async fetchAllAutomationRules(): Promise<any[]> {
+    const first: any = await this.pan.callXy('get', '/api/yd/automation-rules?page=1&page_size=100', undefined, 30_000);
+    const firstRows = Array.isArray(first?.data) ? first.data : Array.isArray(first?.rules) ? first.rules : Array.isArray(first) ? first : null;
+    if (!firstRows || first?.success === false || first?.error) throw new Error('规则 API 响应无效');
+    const legacy = Array.isArray(first);
+    const total = legacy ? firstRows.length : first.total;
+    const totalPages = legacy ? 1 : first.total_pages;
+    const expectedPages = Math.ceil(total / 100);
+    if (!Number.isInteger(total) || total < 0 || total > 10_000 || !Number.isInteger(totalPages)
+      || (!legacy && (first.success !== true || first.page !== 1 || first.page_size !== 100
+        || (totalPages !== expectedPages && !(total === 0 && totalPages === 1))
+        || firstRows.length !== Math.min(total, 100)))) throw new Error('规则分页信息无效');
+    const allRules = [...firstRows];
+    for (let page = 2; page <= totalPages; page++) {
+      const next: any = await this.pan.callXy('get', `/api/yd/automation-rules?page=${page}&page_size=100`, undefined, 30_000);
+      if (!Array.isArray(next?.data) || next.success !== true || next.error || next.page !== page
+        || next.page_size !== 100 || next.total !== total || next.total_pages !== totalPages
+        || next.data.length !== Math.min(100, total - (page - 1) * 100)) throw new Error(`规则第 ${page} 页无效`);
+      allRules.push(...next.data);
+    }
+    if (!legacy && new Set(allRules.map(x => x?.id)).size !== total) throw new Error('规则 ID 缺失或重复');
+    return allRules;
+  }
+
   async getModeBLive() { return Number(await this.kvGet('mode_b_live', 0)) === 1; }
   async setModeBLive(on: boolean) {
     await this.kvSet('mode_b_live', on ? 1 : 0);
@@ -567,26 +625,27 @@ export class YdisksService implements OnModuleInit, OnModuleDestroy {
   /** 接管：删除该商品 Ydisks 规则（防双发）→ executor='yidian' */
   async takeover(goodsIds: string[]) {
     const out: any[] = [];
+    let rules: any[];
+    try {
+      rules = await this.fetchAllAutomationRules();
+    } catch (e: any) {
+      const reason = '规则完整查询失败：' + String(e?.message || e).slice(0, 80);
+      for (const gid of goodsIds) out.push({ goods_id: gid, ok: false, reason });
+      return out;
+    }
     for (const gid of goodsIds) {
       let removed = 0;
       let removeFail = 0;
-      try {
-        const rules: any = await this.pan.callXy('get', '/api/yd/automation-rules');
-        const list = rules?.rules || rules?.data || (Array.isArray(rules) ? rules : []);
-        for (const r of (list as any[])) {
-          if (String(r.item_id || '') === String(gid)) {
-            try {
-              await this.pan.callXy('delete', `/api/yd/automation-rules/${r.id ?? r.rule_id}`);
-              removed++;
-            } catch (e: any) {
-              removeFail++;
-              await this.logs.add('流水线', `接管商品 ${gid}：Ydisks 规则 ${r.id ?? r.rule_id} 删除失败——${String(e?.message || e).slice(0, 80)}`, 0);
-            }
+      for (const r of rules) {
+        if (String(r.item_id || '') === String(gid)) {
+          try {
+            await this.pan.callXy('delete', `/api/yd/automation-rules/${r.id ?? r.rule_id}`);
+            removed++;
+          } catch (e: any) {
+            removeFail++;
+            await this.logs.add('流水线', `接管商品 ${gid}：Ydisks 规则 ${r.id ?? r.rule_id} 删除失败——${String(e?.message || e).slice(0, 80)}`, 0);
           }
         }
-      } catch (e: any) {
-        out.push({ goods_id: gid, ok: false, reason: '规则查询失败：' + String(e?.message || e).slice(0, 80) });
-        continue;
       }
       // 审查修复(P0-4): 规则删除失败时绝不切换执行器——规则没删掉=Ydisks 仍在自动发货，
       // 若此时置 executor='yidian' 则双引擎同时发货。只有确认全部规则已删才接管。

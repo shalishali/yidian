@@ -289,6 +289,8 @@ export class CdkCard {
   @Column({ type: 'text', nullable: true })
   usedOrderId: string;
   @Column({ type: 'text', nullable: true })
+  usedAttemptId: string;             // 领取该卡的唯一发货尝试；退卡必须同时匹配它
+  @Column({ type: 'text', nullable: true })
   usedAt: string;
   @CreateDateColumn()
   createdAt: Date;
@@ -348,6 +350,30 @@ export class XyOrder {
   isBargain: number;                 // 小刀单标记
   @Column({ type: 'integer', default: 0 })
   isReal: number;                    // 1=Ydisks 同步的真实闲鱼订单（真实发送/催收的判定依据）
+  // 发货尝试/租约：防止并发补发与结果不明时自动重发
+  @Column({ type: 'text', default: '' })
+  deliveryState: string;             // '' | sending | retryable | blocked | send_unknown | confirm_pending | done
+  @Column({ type: 'text', nullable: true })
+  deliveryAttemptId: string;
+  @Column({ type: 'text', nullable: true })
+  deliveryLeaseUntil: string;
+  @Column({ type: 'integer', default: 0 })
+  deliveryRetryCount: number;
+  @Column({ type: 'text', nullable: true })
+  deliveryNextRetryAt: string;
+  @Column({ type: 'text', nullable: true })
+  deliveryLastError: string;
+  @Column({ type: 'integer', default: 0 })
+  stockDeducted: number;             // 0未预扣 1预扣/结果不明保留 2已最终扣减
+  // 好评送礼独立租约，避免并发双送或崩溃后重送
+  @Column({ type: 'text', default: '' })
+  giftState: string;                 // '' | sending | retryable | send_unknown | done
+  @Column({ type: 'text', nullable: true })
+  giftAttemptId: string;
+  @Column({ type: 'text', nullable: true })
+  giftLeaseUntil: string;
+  @Column({ type: 'text', nullable: true })
+  giftLastError: string;
   @CreateDateColumn()
   createdAt: Date;
 }

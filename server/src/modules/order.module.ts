@@ -130,15 +130,16 @@ export class OrderService {
   async manualSend(body: any, adminId: number) {
     const orderId = String(body.order_id || '');
     const o0 = await this.orderRepo.findOne({ where: { orderId } });
+    const allowResend = body?.allow_resend === true;
     if (o0?.isReal) {
       // 真实订单：Mode B 引擎真实补发（含 live 开关/SIM 守卫）
-      const real = await this.engine.shipReal(orderId, { force: true });
+      const real = await this.engine.shipReal(orderId, { force: true, allowResend });
       await this.logs.add('自动发货', `手动发货(真实) ${orderId}`, real.ok ? 1 : 0, real.drill ? '[演练]' : (real.reason || '成功'), adminId);
       if (!real.ok && !real.drill) throw new HttpException(real.reason || '发货失败', HttpStatus.BAD_REQUEST);
       const o2 = await this.orderRepo.findOne({ where: { orderId } });
       return { order: this.out(o2), delivery_content: o2.deliveryContent, message: real.message, drill: real.drill || false };
     }
-    const result = await this.engine.ship(orderId, true);
+    const result = await this.engine.ship(orderId, true, { allowResend });
     await this.logs.add('自动发货', `手动发货 ${orderId}`, result.ok ? 1 : 0, result.reason || '成功', adminId);
     if (!result.ok) throw new HttpException(result.reason || '发货失败', HttpStatus.BAD_REQUEST);
     const o = await this.orderRepo.findOne({ where: { orderId } });

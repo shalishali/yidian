@@ -257,7 +257,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed } from 'vue';
+import { ref, reactive, computed, onUnmounted } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import http from '../../api';
@@ -431,6 +431,14 @@ const submitting = ref(false);
 const task = ref(null);
 const taskLog = ref('');
 let pollTimer = null;
+let collectAlive = true;
+function stopTaskPoll() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+onUnmounted(() => {
+  collectAlive = false;
+  stopTaskPoll();
+});
 
 const passCount = computed(() => list.value.filter((x) => x.gate && x.gate.ok).length);
 
@@ -523,6 +531,7 @@ async function submit() {
       .filter((x) => x.gate && x.gate.ok)
       .map((x) => ({ name: x.name, quark_name: x.name, quark_fid: x.fid, price: Number(x.price) || 1, source: x.source || 'self_scan', ...(x.title ? { title: x.title } : {}), ...(x.desc ? { desc: x.desc } : {}) }));
     await http.post('/publish/submit', { batch, price: batch[0]?.price ?? 1, force: force.value });
+    if (!collectAlive) return;
     ElMessage.success('已提交上架流水线（xy 执行：风控间隔→发布→回写）');
     pollTask();
   } catch (e) {
@@ -531,18 +540,25 @@ async function submit() {
 }
 
 function pollTask() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
+  stopTaskPoll();
+  if (!collectAlive) return;
+  const timer = setInterval(async () => {
+    if (!collectAlive) { clearInterval(timer); if (pollTimer === timer) pollTimer = null; return; }
     try {
       const d = await http.get('/publish/task');
+      if (!collectAlive) return;
       if (d && typeof d === 'object') {
         task.value = d;
         const logs = d.logs || d.log || [];
         taskLog.value = Array.isArray(logs) ? logs.slice(-14).join('\n') : String(logs).slice(-600);
-        if (d.phase === 'done' || d.phase === 'failed') { clearInterval(pollTimer); pollTimer = null; }
+        if (d.phase === 'done' || d.phase === 'failed') {
+          clearInterval(timer);
+          if (pollTimer === timer) pollTimer = null;
+        }
       }
     } catch { /* xy 短暂不可达继续轮询 */ }
   }, 3000);
+  pollTimer = timer;
 }
 
 /* ============ Tab2：竞品采集（原逻辑） ============ */

@@ -7,7 +7,7 @@ import {
   Product, DeliveryConfig, GrouponOrder, XyOrder, Shop, BasicConfig,
 } from '../database/entities';
 import { LogService, LogModule } from './log.service';
-import { SimulatorService, EngineModule } from './engine.module';
+import { SimulatorService, EngineService, EngineModule } from './engine.module';
 import { PushService, PushModule } from './push.module';
 import { PanService, PanModule } from './pan.module';
 
@@ -50,6 +50,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       rule_drop_alarm: { count: 0, last_at: null, note: '引擎自动发货规则数滑坡告警(10min一查)' },
       browse_stats: { count: 0, last_at: null, last_error: null, note: '官方数据罗盘采集曝光/浏览/成交指标(12h 一轮)' },
       netdisk_audit: { count: 0, last_at: null, last_error: null, note: '已发布商品 vs 网盘源文件对账(24h 一轮, 缺失即告警)' },
+      delivery_retry: { count: 0, last_at: null, note: '到期自动重试发货（租约超时转人工核对）' },
     },
   };
 
@@ -75,6 +76,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     private sim: SimulatorService,
     private push: PushService,
     private panRef: PanService,
+    private engine?: EngineService,
   ) {}
 
   onModuleInit() {
@@ -99,6 +101,12 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
       await this.grouponAccept();
       await this.globalPendingClose();
       await this.tokenKeepalive();
+      if (this.engine) {
+        await this.engine.sweepDeliveryLeases();
+        const retry = await this.engine.processDueDeliveries(50);
+        if (retry.ok > 0) this.stats.tasks.delivery_retry.count += retry.ok;
+        if (retry.attempted > 0) this.stats.tasks.delivery_retry.last_at = new Date().toISOString();
+      }
       await this.stuckOrderAlarm();
       if (this.tickCount % this.ruleCheckTicks === 0) await this.ruleDropAlarm();
       // 曝光统计: 每 5min 探测一次(未登录=15s空转), 登录后立刻真实拉取, 之后 ≥30min 一轮

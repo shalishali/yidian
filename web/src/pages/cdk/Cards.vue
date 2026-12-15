@@ -78,10 +78,17 @@ async function exportCsv() {
   const p = new URLSearchParams();
   if (query.type_id) p.set('type_id', query.type_id);
   if (query.status !== 'ALL') p.set('status', query.status);
+  if (query.keyword) p.set('keyword', query.keyword);
   const token = localStorage.getItem('yd_token');
   const url = `/adminapi/card/cdk/export?${p.toString()}&__t=${Date.now()}`;
   try {
     const r = await fetch(url, { headers: { 'Authori-zation': 'Bearer ' + token } });
+    if (!r.ok) {
+      let msg = `导出失败（HTTP ${r.status}）`;
+      try { const body = await r.json(); msg = body?.msg || msg; } catch { /* ignore */ }
+      ElMessage.error(msg);
+      return;
+    }
     const blob = await r.blob();
     // 修复：服务端错误包络是 HTTP 200 的 JSON，不能当 CSV 下载
     if (blob.type.includes('json')) {
@@ -89,11 +96,15 @@ async function exportCsv() {
       ElMessage.error(body.msg || '导出失败');
       return;
     }
+    const href = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
+    link.href = href;
     link.download = '卡密导出.csv';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(link.href);
+    link.remove();
+    // 下载启动后再撤销，避免当前微任务立即 revoke 导致下载失败
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
   } catch {
     ElMessage.error('导出请求失败');
   }
